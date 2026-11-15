@@ -95,95 +95,158 @@ async Task HandleClientAsync(TcpClient client, MessagesRepository messagesReposi
     var reader = new StreamReader(sslStream);
     var connection = new ClientConnection { Writer = writer, Client = client };
     Guid assignedId = Guid.Empty;
-    while (true)
-    {
+    bool authenticated = false;
+    int failedAuthAttempts = 0;
+    int emptyReads = 0;
 
+    while (!authenticated)
+    {
         try
         {
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(40));
             var received = await limitedRead.ReadLineLimitedAsync(reader, cts.Token);
-            if (received == null) break;
-            if (string.IsNullOrWhiteSpace(received))
+
+            if (received == null)
             {
-                continue;
+                break;
             }
 
-            var authPacket = JsonSerializer.Deserialize<NetworkPacket>(received);
+            if (string.IsNullOrWhiteSpace(received))
+            {
+                if (++emptyReads >= 10)
+                {
+                    Console.WriteLine($"[SECURITY] {ip}: слишком много пустых пакетов до аутентификации");
+                    break;
+                }
+                continue;
+            }
+            emptyReads = 0;
 
-            if (authPacket != null && authPacket.Type == PacketType.Auth)
+            var authPacket = JsonSerializer.Deserialize<NetworkPacket>(received);
+            if (authPacket == null)
+            {
+                Console.WriteLine($"[SECURITY] {ip}: пустой пакет до аутентификации");
+                break;
+            }
+
+            if (authPacket.Type == PacketType.Auth)
             {
                 Console.WriteLine("Пакет Auth дошел до сервера.");
                 var data = Deser.DeserJson<LoginPayload>(authPacket.PayLoad);
+                if (data == null ||
+                    string.IsNullOrWhiteSpace(data.Username) ||
+                    string.IsNullOrWhiteSpace(data.Password))
+                {
+                    Console.WriteLine($"[SECURITY] {ip}: некорректный Auth");
+                    break;
+                }
 
                 User? user = await repo.AuthAsync(data.Username, data.Password);
-
+                if (user != null && user.Id == Guid.Empty)
+                {
+                    Console.WriteLine($"[SECURITY] {ip}: пользователь с пустым ID отклонён");
+                    break;
+                }
                 if (user != null)
                 {
                     var serUser = Deser.SerJson(user);
                     var packet = new NetworkPacket(PacketType.ServerResponse, serUser);
+                    packet.RequestId = authPacket.RequestId;
                     var final = Deser.SerJson(packet);
                     _failedAttempts.TryRemove(ip, out _);
                     await connection.SendAsync(final);
                     _clients[user.Id] = connection;
                     assignedId = user.Id;
+                    authenticated = true;
                     break;
                 }
-                else
+
+                failedAuthAttempts++;
+                _failedAttempts.AddOrUpdate(ip, 1, (key, oldValue) => oldValue + 1);
+                bool shouldBan = failedAuthAttempts >= 5;
+                if (shouldBan)
                 {
-                    var packet = new NetworkPacket(PacketType.ServerResponse, "ERROR|FORBIDDEN");
-                    var final = Deser.SerJson(packet);
-                    _failedAttempts.AddOrUpdate(ip, 1, (key, oldValue) => oldValue + 1);
-                    await connection.SendAsync(final);
-                    if (_failedAttempts.TryGetValue(ip, out int attempts))
-                    {
-                        if (attempts >= 5)
-                        {
-                            _bannedIps[ip] = DateTime.UtcNow.AddMinutes(15);
-                            Console.WriteLine($"{ip} заблокирован на 15 минут за брутфорс/попытку неправомерного доступа");
-                        }
-                    }
-                    Console.WriteLine("Ошибка авторизации: неверный пароль");
+                    _bannedIps[ip] = DateTime.UtcNow.AddMinutes(15);
+                    Console.WriteLine($"{ip} заблокирован на 15 минут за брутфорс/попытку неправомерного доступа");
                 }
+
+                var denyPacket = new NetworkPacket(PacketType.ServerResponse, "ERROR|FORBIDDEN");
+                denyPacket.RequestId = authPacket.RequestId;
+                await connection.SendAsync(Deser.SerJson(denyPacket));
+
+                if (shouldBan)
+                {
+                    break;
+                }
+                Console.WriteLine("Ошибка авторизации: неверный пароль");
+                continue;
             }
 
-            if (authPacket != null && authPacket.Type == PacketType.Register)
+            if (authPacket.Type == PacketType.Register)
             {
                 var data = Deser.DeserJson<RegisterPayload>(authPacket.PayLoad);
-                bool success = await repo.Register(data.id, data.Name, data.Username, data.Password, data.PublicKey);
+                if (data == null ||
+                    data.id == Guid.Empty ||
+                    string.IsNullOrWhiteSpace(data.Name) ||
+                    string.IsNullOrWhiteSpace(data.Username) ||
+                    string.IsNullOrWhiteSpace(data.Password))
+                {
+                    Console.WriteLine($"[SECURITY] {ip}: некорректный Register");
+                    var invalid = new NetworkPacket(PacketType.ServerResponse, "ERROR|INVALID_PAYLOAD");
+                    invalid.RequestId = authPacket.RequestId;
+                    await connection.SendAsync(Deser.SerJson(invalid));
+                    break;
+                }
 
+                bool success = await repo.Register(data.id, data.Name, data.Username, data.Password, data.PublicKey);
                 if (success)
                 {
+                    var netAnswer = new NetworkPacket(PacketType.ServerResponse, "OK");
+                    netAnswer.RequestId = authPacket.RequestId;
+                    await connection.SendAsync(Deser.SerJson(netAnswer));
                     _clients[data.id] = connection;
                     assignedId = data.id;
-                    var netAnswer = new NetworkPacket(PacketType.ServerResponse, "OK");
-                    await connection.SendAsync(Deser.SerJson(netAnswer));
+                    _failedAttempts.TryRemove(ip, out _);
+                    authenticated = true;
                     Console.WriteLine($"Клиент успешно зарегистрирован: {assignedId}");
                     break;
                 }
-                else
-                {
-                    _failedAttempts.AddOrUpdate(ip, 1, (key, oldValue) => oldValue + 1);
-                    if (_failedAttempts.TryGetValue(ip, out int attempts))
-                    {
-                        if (attempts >= 5)
-                        {
-                            Console.WriteLine($"{ip} заблокирован на 15 минут за брутфорс/попытку неправомерного доступа");
-                            _bannedIps[ip] = DateTime.UtcNow.AddMinutes(15);
-                        }
-                    }
-                    var alert = new NetworkPacket(PacketType.ServerResponse, "ERROR|USERNAME_TAKEN");
-                    alert.RequestId = authPacket.RequestId;
-                    await connection.SendAsync(Deser.SerJson(alert));
 
+                failedAuthAttempts++;
+                _failedAttempts.AddOrUpdate(ip, 1, (key, oldValue) => oldValue + 1);
+                bool shouldBanRegister = failedAuthAttempts >= 5;
+                if (shouldBanRegister)
+                {
+                    _bannedIps[ip] = DateTime.UtcNow.AddMinutes(15);
+                    Console.WriteLine($"{ip} заблокирован на 15 минут за брутфорс/попытку неправомерного доступа");
                 }
 
+                var alert = new NetworkPacket(PacketType.ServerResponse, "ERROR|USERNAME_TAKEN");
+                alert.RequestId = authPacket.RequestId;
+                await connection.SendAsync(Deser.SerJson(alert));
+
+                if (shouldBanRegister)
+                {
+                    break;
+                }
+                continue;
             }
+
+            Console.WriteLine($"[SECURITY] {ip}: пакет {(int)authPacket.Type} до аутентификации");
+            break;
         }
         catch (Exception ex)
         {
             Console.WriteLine($"Не удалось войти. {ex.Message}");
             break;
         }
+    }
+
+    if (!authenticated)
+    {
+        Console.WriteLine($"[SECURITY] {ip}: соединение закрыто до аутентификации");
+        client.Close();
+        return;
     }
 
     _ = Task.Run(async () =>
@@ -580,6 +643,11 @@ async Task HandleClientAsync(TcpClient client, MessagesRepository messagesReposi
 
     }
 
+    if (assignedId != Guid.Empty)
+    {
+        _clients.TryRemove(assignedId, out _);
+    }
+    client.Close();
 }
 async Task SendPrivateMessage(Message msg, string rawJson)
 {

@@ -110,7 +110,7 @@ public class GroupsRepository
 
             using (var command = new SqliteCommand(query, connection))
             {
-                command.Parameters.AddWithValue("@userid", userId);
+                command.Parameters.AddWithValue("@userid", userId.ToString());
                 using (var reader = await command.ExecuteReaderAsync())
                 {
                     while (await reader.ReadAsync())
@@ -126,12 +126,13 @@ public class GroupsRepository
                 }
                 foreach (var group in resultGroups)
                 {
-                    var request = "SELECT UserId FROM GroupMembers WHERE GroupId = @groupid";
-                    using(var comm = new SqliteCommand(request, connection))
+                    const string request = "SELECT UserId FROM GroupMembers WHERE GroupId = @groupid ORDER BY UserId";
+                    using (var comm = new SqliteCommand(request, connection))
                     {
-                        using(var read = await comm.ExecuteReaderAsync())
+                        comm.Parameters.AddWithValue("@groupid", group.Id.ToString());
+                        using (var read = await comm.ExecuteReaderAsync())
                         {
-                            while(await read.ReadAsync())
+                            while (await read.ReadAsync())
                             {
                                 var userid = Guid.Parse(read.GetString(0));
                                 group.Members.Add(userid);
