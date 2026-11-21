@@ -28,8 +28,13 @@ public class CallService
 
     private void Cleanup(string reason)
     {
-        _peerConn?.Close(reason);
+        if (currentState == CallState.Idle) return; // уже прибрались
+
+        currentState = CallState.Idle; // ставим Idle ДО Close: Close может синхронно дернуть onconnectionstatechange -> Cleanup
+
+        var conn = _peerConn;
         _peerConn = null;
+        conn?.Close(reason);
 
         CurrentCallId = Guid.Empty;
         PeerUserId = Guid.Empty;
@@ -180,7 +185,7 @@ public class CallService
     {
         if (_peerConn == null) return;
 
-        _peerConn.setRemoteDescription(new RTCSessionDescriptionInit
+        var result = _peerConn.setRemoteDescription(new RTCSessionDescriptionInit
         {
             type = sdpType,
             sdp = sdp
@@ -206,8 +211,8 @@ public class CallService
                 call.SenderId = _myUserId;
                 call.Data = "BUSY";
 
+                await _net.SendCallSignalAsync(PacketType.CallHangup, call);
                 return;
-
             }
             CurrentCallId = payload.CallId;
             PeerUserId = payload.SenderId;
