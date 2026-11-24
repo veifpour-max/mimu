@@ -7,6 +7,11 @@ public class CallService
     private NetworkService? _net { get; set; }
     private Guid _myUserId = Guid.Empty;
     private bool _forceTurnRelay;
+    public bool ForceTurnRelay
+    {
+        get => _forceTurnRelay;
+        set => _forceTurnRelay = value;
+    }
     public CallState currentState { get; set; }
     public Guid CurrentCallId;
     public Guid PeerUserId;
@@ -23,14 +28,28 @@ public class CallService
         _myUserId = myUserId;
         _forceTurnRelay = forceTurnRelay;
         currentState = CallState.Idle;
-        _net.OnCallSignalReceived += HandleSignal;
+        if (_net != null)
+        {
+            _net.OnCallSignalReceived += HandleSignal;
+        }
+    }
+
+    public void Detach()
+    {
+        if (_net != null)
+        {
+            _net.OnCallSignalReceived -= HandleSignal;
+        }
+        _net = null;
+        Cleanup("DETACHED");
     }
 
     private void Cleanup(string reason)
     {
         if (currentState == CallState.Idle) return; // уже прибрались
 
-        currentState = CallState.Idle; // ставим Idle ДО Close: Close может синхронно дернуть onconnectionstatechange -> Cleanup
+        // Ставим Idle ДО Close: Close может синхронно дернуть onconnectionstatechange -> Cleanup.
+        currentState = CallState.Idle;
 
         var conn = _peerConn;
         _peerConn = null;
@@ -86,7 +105,10 @@ public class CallService
             callSig.SenderId = _myUserId;
             callSig.Data = cand.ToString();
 
-            await _net.SendCallSignalAsync(PacketType.IceCandidate, callSig);
+            if (_net != null)
+            {
+                await _net.SendCallSignalAsync(PacketType.IceCandidate, callSig);
+            }
         };
 
         _peerConn.onconnectionstatechange += state =>
@@ -98,9 +120,39 @@ public class CallService
             }
             if (state == RTCPeerConnectionState.failed || state == RTCPeerConnectionState.closed)
             {
+
+                if (currentState != CallState.Idle)
+                {
+                    _ = SendHangupToPeerAsync("CONNECTION_LOST");
+                }
                 Cleanup("CONNECTION_LOST");
             }
         };
+    }
+
+    private async Task SendHangupToPeerAsync(string reason)
+    {
+        if (_net == null || CurrentCallId == Guid.Empty || PeerUserId == Guid.Empty)
+        {
+            return;
+        }
+
+        var signal = new CallSignalPayload
+        {
+            CallId = CurrentCallId,
+            SenderId = _myUserId,
+            TargetUserId = PeerUserId,
+            Data = reason
+        };
+
+        try
+        {
+            await _net.SendCallSignalAsync(PacketType.CallHangup, signal);
+        }
+        catch
+        {
+            // Вторая сторона могла уже отключиться — сигнализация не критична.
+        }
     }
 
     public async Task StartCallAsync(Guid targetUserId)
@@ -113,6 +165,7 @@ public class CallService
         CurrentCallId = Guid.NewGuid();
         PeerUserId = targetUserId;
         currentState = CallState.OutgoingRinging;
+        OnStateChanged?.Invoke(currentState);
         InitPeerConnection(creds);
 
         var offer = _peerConn.createOffer();
@@ -134,6 +187,7 @@ public class CallService
             throw new InvalidOperationException();
         }
         currentState = CallState.Connecting;
+        OnStateChanged?.Invoke(currentState);
         var creds = await _net.GetTurnCredentialsAsync();
         InitPeerConnection(creds);
 
@@ -158,7 +212,7 @@ public class CallService
         string ansString = answer.sdp;
 
         var callSignal = new CallSignalPayload();
-        callSignal.CallId = CurrentCallId; // ? по идее правильно 
+        callSignal.CallId = CurrentCallId;
         callSignal.SenderId = _myUserId;
         callSignal.Data = ansString;
         callSignal.TargetUserId = PeerUserId;
@@ -171,13 +225,7 @@ public class CallService
     {
         if (currentState != CallState.Idle)
         {
-            var hungUpSignal = new CallSignalPayload();
-            hungUpSignal.CallId = CurrentCallId; // а вот тут не уверен 
-            hungUpSignal.SenderId = _myUserId;
-            hungUpSignal.TargetUserId = PeerUserId;
-            hungUpSignal.Data = reason;
-            await _net.SendCallSignalAsync(PacketType.CallHangup, hungUpSignal);
-
+            await SendHangupToPeerAsync(reason);
             Cleanup(reason);
         }
     }
@@ -201,6 +249,11 @@ public class CallService
     }
     private async void HandleSignal(PacketType type, CallSignalPayload payload)
     {
+        if (_net == null)
+        {
+            return;
+        }
+
         if (type == PacketType.CallOffer)
         {
             if (currentState != CallState.Idle)
@@ -211,7 +264,14 @@ public class CallService
                 call.SenderId = _myUserId;
                 call.Data = "BUSY";
 
-                await _net.SendCallSignalAsync(PacketType.CallHangup, call);
+                try
+                {
+                    await _net.SendCallSignalAsync(PacketType.CallHangup, call);
+                }
+                catch
+                {
+                    // сеть могла отвалиться — не роняем приложение
+                }
                 return;
             }
             CurrentCallId = payload.CallId;
@@ -231,11 +291,13 @@ public class CallService
             if (type == PacketType.CallAnswer)
             {
                 currentState = CallState.Connecting;
+                OnStateChanged?.Invoke(currentState);
                 ApplyRemoteSdpAndFlushCandidates(payload.Data!, RTCSdpType.answer);
             }
             if (type == PacketType.CallHangup)
             {
-                Cleanup(payload.Data ?? "REMOTE_HANGUP");
+                var reason = payload.Data == "HANGUP" ? "REMOTE_HANGUP" : (payload.Data ?? "REMOTE_HANGUP");
+                Cleanup(reason);
             }
             if (type == PacketType.IceCandidate)
             {

@@ -399,6 +399,7 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             _myId = user.Id;
             _net.StartListening();
+            AttachCallService();
 
             var privateKey = _sessionManager.LoadPrivateKey();
             if (privateKey != null)
@@ -437,6 +438,8 @@ public partial class MainWindowViewModel : ViewModelBase
 
 
     private readonly NetworkService _net = new NetworkService();
+    private CallService? _callService;
+    public CallViewModel Call { get; } = new();
     public string Greeting { get; } = "LocalMimu v0.1";
     private readonly AppConfig _config = ConfigLoader.Load();
     public Brush MessagesBrush;
@@ -516,6 +519,25 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         get => _serverPort;
         set => SetProperty(ref _serverPort, value);
+    }
+
+    public bool ForceTurnRelay
+    {
+        get => _config.ForceTurnRelay;
+        set
+        {
+            if (_config.ForceTurnRelay == value) return;
+            _config.ForceTurnRelay = value;
+            OnPropertyChanged();
+            ConfigLoader.Save(_config);
+            if (_callService != null)
+            {
+                _callService.ForceTurnRelay = value;
+            }
+            StatusMessage = value
+                ? "Следующий звонок пойдёт только через TURN"
+                : "Следующий звонок будет использовать прямое соединение";
+        }
     }
 
     public Guid MyId => _myId;
@@ -631,6 +653,7 @@ public partial class MainWindowViewModel : ViewModelBase
             OnPropertyChanged(nameof(CurrentChatSubtitle));
             OnPropertyChanged(nameof(IsChatOpen));
             OnPropertyChanged(nameof(IsGroupSelected));
+            OnPropertyChanged(nameof(IsDirectChatOpen));
             OnPropertyChanged(nameof(SelectedChat));
         }
     }
@@ -658,6 +681,7 @@ public partial class MainWindowViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CurrentChatSubtitle));
                 OnPropertyChanged(nameof(IsChatOpen));
                 OnPropertyChanged(nameof(IsGroupSelected));
+                OnPropertyChanged(nameof(IsDirectChatOpen));
                 OnPropertyChanged(nameof(SelectedChat));
             }
         }
@@ -666,6 +690,7 @@ public partial class MainWindowViewModel : ViewModelBase
     public string CurrentChatTitle => SelectedGroup?.Name ?? SelectedUser?.Username ?? "";
     public string CurrentChatSubtitle => SelectedGroup != null ? "группа" : "";
     public bool IsChatOpen => SelectedUser != null || SelectedGroup != null;
+    public bool IsDirectChatOpen => SelectedUser != null && SelectedGroup == null;
 
     public ObservableCollection<object> ChatItems { get; } = new();
     public ObservableCollection<object> SidebarItems { get; } = new();
@@ -885,12 +910,43 @@ public partial class MainWindowViewModel : ViewModelBase
             {
                 IndicatorText = "Нет сети";
                 IndicatorColor = Palette.Gray;
+                DetachCallService();
             });
             if (!_isReconnecting)
             {
                 _ = ReconnectLoopAsync();
             }
         }
+    }
+
+    private void AttachCallService()
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            DetachCallService();
+            _callService = new CallService(_net, _myId, _config.ForceTurnRelay);
+            Call.Attach(_callService, ResolvePeerName);
+        });
+    }
+
+    private void DetachCallService()
+    {
+        Call.Detach();
+        _callService?.Detach();
+        _callService = null;
+    }
+
+    private string ResolvePeerName(Guid userId)
+    {
+        var user = ActiveChats.FirstOrDefault(u => u.Id == userId);
+        if (user == null) return "Неизвестный";
+        return string.IsNullOrWhiteSpace(user.Name) ? user.Username : user.Name;
+    }
+
+    public void StartCallWithSelectedUser()
+    {
+        if (SelectedUser == null || SelectedGroup != null) return;
+        _ = Call.StartCallAsync(SelectedUser);
     }
 
     public void ReconnectNow()
@@ -1474,9 +1530,10 @@ public partial class MainWindowViewModel : ViewModelBase
                 {
                     StatusMessage = $"Критическая ошибка! Приватный ключ не найден. Чат невозможен";
                 }
-                _sessionManager.SaveSession(user.Username, Password, user.Id, "127.0.0.1");
+                _sessionManager.SaveSession(user.Username, Password, user.Id, _config.ServerIp);
                 StatusMessage = $"Добро пожаловать, {user.Username}";
                 _net.StartListening();
+                AttachCallService();
                 IsLoginVisible = false;
                 IsRegisterVisible = false;
                 IsMainVisible = true;

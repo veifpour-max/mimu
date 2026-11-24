@@ -21,6 +21,10 @@ public static class Icons
     public static Geometry? ArrowForward => Load("arrow-right");
     public static Geometry? ArrowsClockwise => Load("arrows-clockwise");
     public static Geometry? Gear => Load("gear");
+    public static Geometry? Phone => Load("phone");
+    public static Geometry? PhoneDisconnect => Load("phone-disconnect");
+    public static Geometry? Microphone => Load("microphone");
+    public static Geometry? MicrophoneSlash => Load("microphone-slash");
 
     public static Geometry? Load(string name)
     {

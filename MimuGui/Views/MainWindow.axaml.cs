@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Shapes;
 using MimuGui.ViewModels;
 using MimuGui.Design;
+using Avalonia.Automation;
 using Avalonia.Data;
 using Avalonia.Layout;
 using Avalonia.Styling;
@@ -219,6 +220,221 @@ public partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Center,
             Child = content
+        };
+    }
+
+    private static Button BuildCallActionButton(Geometry? icon, IBrush background, string tooltip, Action onClick)
+    {
+        var button = new Button
+        {
+            Width = 56,
+            Height = 56,
+            Padding = new Avalonia.Thickness(0),
+            Background = background,
+            CornerRadius = new Avalonia.CornerRadius(28),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            [ToolTip.TipProperty] = tooltip,
+            [AutomationProperties.NameProperty] = tooltip,
+            Content = new Path
+            {
+                Data = icon,
+                Width = 24,
+                Height = 24,
+                Stretch = Stretch.Uniform,
+                Fill = Palette.White
+            }
+        };
+        button.Click += (_, _) => onClick();
+        return button;
+    }
+
+    private Control BuildCallOverlay()
+    {
+        var acceptButton = BuildCallActionButton(Icons.Phone, Palette.Green, "Принять",
+            () => _ = _vm.Call.AcceptAsync());
+        var declineButton = BuildCallActionButton(Icons.PhoneDisconnect, Palette.Red, "Отклонить",
+            () => _vm.Call.Decline());
+
+        var incomingActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 32,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            [!StackPanel.IsVisibleProperty] = new Binding("Call.IsIncoming"),
+            Children = { acceptButton, declineButton }
+        };
+
+        var muteButton = new Button
+        {
+            Width = 56,
+            Height = 56,
+            Padding = new Avalonia.Thickness(0),
+            CornerRadius = new Avalonia.CornerRadius(28),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            [ToolTip.TipProperty] = "Микрофон",
+            [AutomationProperties.NameProperty] = "Микрофон",
+            [!Button.BackgroundProperty] = new Binding("Call.IsMuted")
+            {
+                Converter = new FuncValueConverter<bool, IBrush>(muted =>
+                    muted ? Palette.Purple : Palette.SurfaceContainerHigh)
+            },
+            [!Button.IsEnabledProperty] = new Binding("Call.CanToggleMute"),
+            Content = new Panel
+            {
+                Children =
+                {
+                    new Path
+                    {
+                        Data = Icons.Microphone,
+                        Width = 24,
+                        Height = 24,
+                        Stretch = Stretch.Uniform,
+                        Fill = Palette.OnSurface,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        [!Path.IsVisibleProperty] = new Binding("Call.IsMuted")
+                        {
+                            Converter = new FuncValueConverter<bool, bool>(muted => !muted)
+                        }
+                    },
+                    new Path
+                    {
+                        Data = Icons.MicrophoneSlash,
+                        Width = 24,
+                        Height = 24,
+                        Stretch = Stretch.Uniform,
+                        Fill = Palette.OnSurface,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        [!Path.IsVisibleProperty] = new Binding("Call.IsMuted")
+                    }
+                }
+            }
+        };
+        muteButton.Click += (_, _) => _vm.Call.ToggleMute();
+
+        var activeHangup = BuildCallActionButton(Icons.PhoneDisconnect, Palette.Red, "Завершить",
+            () => _vm.Call.Hangup());
+
+        var activeActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 24,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            [!StackPanel.IsVisibleProperty] = new Binding("Call.IsActive"),
+            Children = { muteButton, activeHangup }
+        };
+
+        var outgoingHangup = BuildCallActionButton(Icons.PhoneDisconnect, Palette.Red, "Отменить",
+            () => _vm.Call.Hangup());
+
+        var outgoingActions = new StackPanel
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            [!StackPanel.IsVisibleProperty] = new Binding("Call.IsOutgoing"),
+            Children = { outgoingHangup }
+        };
+
+        var card = new Border
+        {
+            Width = 360,
+            Background = Palette.SurfaceContainer,
+            BorderBrush = Palette.OutlineVariant,
+            BorderThickness = new Avalonia.Thickness(1),
+            CornerRadius = new Avalonia.CornerRadius(16),
+            Padding = new Avalonia.Thickness(28),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new StackPanel
+            {
+                Children =
+                {
+                    new Border
+                    {
+                        Width = 76,
+                        Height = 76,
+                        CornerRadius = new Avalonia.CornerRadius(38),
+                        Background = Palette.SurfaceContainerHighest,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Child = new TextBlock
+                        {
+                            [!TextBlock.TextProperty] = new Binding("Call.PeerInitial"),
+                            FontSize = 30,
+                            FontWeight = FontWeight.SemiBold,
+                            Foreground = Palette.OnSurface,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center
+                        }
+                    },
+                    new TextBlock
+                    {
+                        [!TextBlock.TextProperty] = new Binding("Call.PeerName"),
+                        FontSize = 20,
+                        FontWeight = FontWeight.SemiBold,
+                        Foreground = Palette.OnSurface,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        TextAlignment = TextAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        MaxWidth = 304,
+                        Margin = new Avalonia.Thickness(0, 16, 0, 0)
+                    },
+                    new TextBlock
+                    {
+                        [!TextBlock.TextProperty] = new Binding("Call.StatusText"),
+                        FontSize = 12,
+                        Foreground = Palette.OnSurfaceVariant,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Avalonia.Thickness(0, 4, 0, 0)
+                    },
+                    new TextBlock
+                    {
+                        [!TextBlock.TextProperty] = new Binding("Call.DurationText"),
+                        FontSize = 14,
+                        FontWeight = FontWeight.Medium,
+                        Foreground = Palette.OnSurface,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        Margin = new Avalonia.Thickness(0, 12, 0, 0),
+                        [!TextBlock.IsVisibleProperty] = new Binding("Call.IsInCall")
+                    },
+                    new Panel
+                    {
+                        Margin = new Avalonia.Thickness(0, 28, 0, 0),
+                        Children = { incomingActions, activeActions, outgoingActions }
+                    }
+                }
+            }
+        };
+
+        return new Panel
+        {
+            Background = Brush.Parse("#CC000000"),
+            [!Panel.IsVisibleProperty] = new Binding("Call.IsCallVisible"),
+            Children = { card }
+        };
+    }
+
+    private Control BuildCallToast()
+    {
+        return new Border
+        {
+            Background = Palette.SurfaceContainerHigh,
+            BorderBrush = Palette.OutlineVariant,
+            BorderThickness = new Avalonia.Thickness(1),
+            CornerRadius = new Avalonia.CornerRadius(18),
+            Padding = new Avalonia.Thickness(16, 9),
+            Margin = new Avalonia.Thickness(0, 0, 0, 78),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            IsHitTestVisible = false,
+            [!Border.IsVisibleProperty] = new Binding("Call.IsToastVisible"),
+            Child = new TextBlock
+            {
+                [!TextBlock.TextProperty] = new Binding("Call.ToastText"),
+                FontSize = 12,
+                Foreground = Palette.OnSurface
+            }
         };
     }
 
@@ -572,6 +788,33 @@ public partial class MainWindow : Window
                 }
             };
         }));
+
+        var callButton = new Button
+        {
+            [Grid.ColumnProperty] = 1,
+            Width = 38,
+            Height = 38,
+            Margin = new Avalonia.Thickness(0, 0, 10, 0),
+            Padding = new Avalonia.Thickness(0),
+            Background = Brushes.Transparent,
+            CornerRadius = new Avalonia.CornerRadius(19),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            [ToolTip.TipProperty] = "Позвонить",
+            [AutomationProperties.NameProperty] = "Позвонить",
+            Content = new Path
+            {
+                Data = Icons.Phone,
+                Width = 18,
+                Height = 18,
+                Stretch = Stretch.Uniform,
+                Fill = Palette.OnSurfaceVariant
+            },
+            [!Button.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.IsDirectChatOpen)),
+            [!Button.IsEnabledProperty] = new Binding("Call.CanStartCall")
+        };
+        callButton.Click += (_, _) => _vm.StartCallWithSelectedUser();
 
         this.Content = new Panel()
         {
@@ -1005,6 +1248,13 @@ public partial class MainWindow : Window
                                                             Background = Palette.SurfaceContainerLowest,
                                                             Foreground = Palette.OnSurface,
                                                         },
+                                                        new CheckBox
+                                                        {
+                                                            Content = "Только через TURN",
+                                                            FontSize = 11,
+                                                            Foreground = Palette.OnSurfaceVariant,
+                                                            [!CheckBox.IsCheckedProperty] = new Binding(nameof(MainWindowViewModel.ForceTurnRelay)) { Mode = BindingMode.TwoWay }
+                                                        },
                                                         new Button
                                                         {
                                                             Content = "Сохранить",
@@ -1035,50 +1285,58 @@ public partial class MainWindow : Window
                                 {
                                     [Grid.RowProperty] = 0,
                                     Background = Palette.SurfaceContainer,
-                                    Child = new StackPanel()
+                                    Child = new Grid()
                                     {
-                                        VerticalAlignment = VerticalAlignment.Center,
-                                        Margin = Avalonia.Thickness.Parse("10,0"),
+                                        ColumnDefinitions = new ColumnDefinitions("*, Auto"),
                                         Children =
                                         {
                                             new StackPanel()
                                             {
-                                                Orientation = Orientation.Horizontal,
-                                                Spacing = 8,
+                                                VerticalAlignment = VerticalAlignment.Center,
+                                                Margin = Avalonia.Thickness.Parse("10,0"),
                                                 Children =
                                                 {
+                                                    new StackPanel()
+                                                    {
+                                                        Orientation = Orientation.Horizontal,
+                                                        Spacing = 8,
+                                                        Children =
+                                                        {
+                                                            new TextBlock()
+                                                            {
+                                                                [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.CurrentChatTitle)),
+                                                                Foreground = Palette.OnSurface,
+                                                                FontWeight = FontWeight.Bold,
+                                                                FontSize = 13,
+                                                                TextTrimming = TextTrimming.CharacterEllipsis
+                                                            },
+                                                            new Border()
+                                                            {
+                                                                CornerRadius = new Avalonia.CornerRadius(3),
+                                                                BorderBrush = Palette.OutlineVariant,
+                                                                BorderThickness = new Avalonia.Thickness(1),
+                                                                Padding = new Avalonia.Thickness(5, 1),
+                                                                VerticalAlignment = VerticalAlignment.Center,
+                                                                [!Border.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.IsGroupSelected)),
+                                                                Child = new TextBlock
+                                                                {
+                                                                    Text = "группа",
+                                                                    FontSize = 10,
+                                                                    Foreground = Palette.OnSurfaceVariant
+                                                                }
+                                                            }
+                                                        }
+                                                    },
                                                     new TextBlock()
                                                     {
-                                                        [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.CurrentChatTitle)),
-                                                        Foreground = Palette.OnSurface,
-                                                        FontWeight = FontWeight.Bold,
-                                                        FontSize = 13,
+                                                        [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.StatusMessage)),
+                                                        Foreground = Palette.OnSurfaceVariant,
+                                                        FontSize = 11,
                                                         TextTrimming = TextTrimming.CharacterEllipsis
-                                                    },
-                                                    new Border()
-                                                    {
-                                                        CornerRadius = new Avalonia.CornerRadius(3),
-                                                        BorderBrush = Palette.OutlineVariant,
-                                                        BorderThickness = new Avalonia.Thickness(1),
-                                                        Padding = new Avalonia.Thickness(5, 1),
-                                                        VerticalAlignment = VerticalAlignment.Center,
-                                                        [!Border.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.IsGroupSelected)),
-                                                        Child = new TextBlock
-                                                        {
-                                                            Text = "группа",
-                                                            FontSize = 10,
-                                                            Foreground = Palette.OnSurfaceVariant
-                                                        }
                                                     }
                                                 }
                                             },
-                                            new TextBlock()
-                                            {
-                                                [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.StatusMessage)),
-                                                Foreground = Palette.OnSurfaceVariant,
-                                                FontSize = 11,
-                                                TextTrimming = TextTrimming.CharacterEllipsis
-                                            }
+                                            callButton
                                         }
                                     }
                                 },
@@ -1153,7 +1411,9 @@ public partial class MainWindow : Window
                     }
                 },
                 BuildPlusButton(),
-                BuildGroupCreationMenu()
+                BuildGroupCreationMenu(),
+                BuildCallOverlay(),
+                BuildCallToast()
             }
         };
     }
