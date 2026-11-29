@@ -178,7 +178,6 @@ public class CallService
         InitPeerConnection(creds);
 
         var offer = _peerConn.createOffer();
-        await _peerConn.setLocalDescription(offer);
         string sdpString = offer.sdp;
 
         var callSignal = new CallSignalPayload();
@@ -188,6 +187,7 @@ public class CallService
         callSignal.TargetUserId = targetUserId;
 
         await _net.SendCallSignalAsync(PacketType.CallOffer, callSignal);
+        await _peerConn.setLocalDescription(offer);
     }
     public async Task AcceptCallAsync()
     {
@@ -217,7 +217,6 @@ public class CallService
         }
         _earlyIceCandidates.Clear();
         var answer = _peerConn.createAnswer();
-        await _peerConn.setLocalDescription(answer);
         string ansString = answer.sdp;
 
         var callSignal = new CallSignalPayload();
@@ -225,8 +224,8 @@ public class CallService
         callSignal.SenderId = _myUserId;
         callSignal.Data = ansString;
         callSignal.TargetUserId = PeerUserId;
-
         await _net.SendCallSignalAsync(PacketType.CallAnswer, callSignal);
+        await _peerConn.setLocalDescription(answer);
 
     }
 
