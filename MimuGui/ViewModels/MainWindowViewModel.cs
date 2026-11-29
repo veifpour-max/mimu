@@ -984,7 +984,7 @@ public partial class MainWindowViewModel : ViewModelBase
         {
             user = new User("Unknown", msg.SenderUsername) { Id = msg.SenderID };
             ActiveChats.Add(user);
-        }
+        } 
 
         if (string.IsNullOrEmpty(user.PublicKey))
             await FetchPublicKeyAsync(user);

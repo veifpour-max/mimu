@@ -5,6 +5,8 @@ using SIPSorceryMedia.Abstractions;
 public class CallService
 {
     private NetworkService? _net { get; set; }
+    private AudioSession? audio {get; set;}
+    private bool isMuted;
     private Guid _myUserId = Guid.Empty;
     private bool _forceTurnRelay;
     public bool ForceTurnRelay
@@ -47,10 +49,11 @@ public class CallService
     private void Cleanup(string reason)
     {
         if (currentState == CallState.Idle) return; // уже прибрались
-
-        // Ставим Idle ДО Close: Close может синхронно дернуть onconnectionstatechange -> Cleanup.
+        
+        audio?.Dispose();
+        audio = null;
+        isMuted = false;
         currentState = CallState.Idle;
-
         var conn = _peerConn;
         _peerConn = null;
         conn?.Close(reason);
@@ -64,6 +67,11 @@ public class CallService
         currentState = CallState.Idle;
         OnStateChanged?.Invoke(currentState);
         OnCallEnded?.Invoke(reason);
+    }
+
+    public void SetMute(bool muted)
+    {
+        isMuted = muted;
     }
 
     private void InitPeerConnection(TurnCredentials? creds)
@@ -116,6 +124,8 @@ public class CallService
             if (state == RTCPeerConnectionState.connected)
             {
                 currentState = CallState.InCall;
+                audio = new AudioSession(_peerConn);
+                audio.SetMute(isMuted);
                 OnStateChanged?.Invoke(currentState);
             }
             if (state == RTCPeerConnectionState.failed || state == RTCPeerConnectionState.closed)
@@ -151,7 +161,6 @@ public class CallService
         }
         catch
         {
-            // Вторая сторона могла уже отключиться — сигнализация не критична.
         }
     }
 
@@ -270,7 +279,6 @@ public class CallService
                 }
                 catch
                 {
-                    // сеть могла отвалиться — не роняем приложение
                 }
                 return;
             }
