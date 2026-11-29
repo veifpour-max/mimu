@@ -203,6 +203,7 @@ public class CallViewModel : ViewModelBase
         if (CanToggleMute)
         {
             IsMuted = !IsMuted;
+            _call?.SetMute(IsMuted);
         }
     }
 

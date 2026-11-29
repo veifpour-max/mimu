@@ -72,6 +72,7 @@ public class CallService
     public void SetMute(bool muted)
     {
         isMuted = muted;
+        audio?.SetMute(muted);
     }
 
     private void InitPeerConnection(TurnCredentials? creds)
@@ -126,6 +127,7 @@ public class CallService
                 currentState = CallState.InCall;
                 audio = new AudioSession(_peerConn);
                 audio.SetMute(isMuted);
+                audio.Start();
                 OnStateChanged?.Invoke(currentState);
             }
             if (state == RTCPeerConnectionState.failed || state == RTCPeerConnectionState.closed)
