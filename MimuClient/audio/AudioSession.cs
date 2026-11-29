@@ -47,6 +47,7 @@ public class AudioSession : IDisposable
 
     private void OnRtpPacketReceived(IPEndPoint rem, SDPMediaTypesEnum media, RTPPacket packet)
     {
+        Console.WriteLine($"[AUDIO RTP] media={media}, len={packet.Payload?.Length}");
         if (media != SDPMediaTypesEnum.audio || packet.Payload == null || packet.Payload.Length == 0)
         {
             return;
@@ -61,6 +62,7 @@ public class AudioSession : IDisposable
     {
         try
         {
+            
             ALDevice playbackDevice = ALC.OpenDevice(null);
             ALContext context = ALContext.Null;
             int source = 0;
@@ -90,6 +92,7 @@ public class AudioSession : IDisposable
 
                 while (!_cts.IsCancellationRequested)
                 {
+                    Console.WriteLine($"[AUDIO] Старт петли! Play={playbackDevice != ALDevice.Null}, Mic={captureDevice != ALCaptureDevice.Null}");
                     bool didWork = false;
                     if (captureDevice != ALCaptureDevice.Null)
                     {
