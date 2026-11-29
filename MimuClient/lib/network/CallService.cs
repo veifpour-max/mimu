@@ -98,7 +98,7 @@ public class CallService
         }
         _peerConn = new RTCPeerConnection(rtcConf);
 
-        var format = new SDPAudioVideoMediaFormat(SDPWellKnownMediaFormatsEnum.PCMU);
+        var format = new SDPAudioVideoMediaFormat(SDPMediaTypesEnum.audio, 111, "opus", 48000, 2, "useinbandfec=1; stereo=0; sprop-stereo=0");
         var track = new MediaStreamTrack(SDPMediaTypesEnum.audio, false, new List<SDPAudioVideoMediaFormat> { format }, MediaStreamStatusEnum.SendRecv);
 
         _peerConn.addTrack(track);

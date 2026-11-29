@@ -6,13 +6,15 @@ using OpenTK.Audio.OpenAL;
 using Org.BouncyCastle.Pqc.Crypto.Saber;
 using SIPSorcery.Media;
 using SIPSorcery.Net;
+using Concentus;
+using Concentus.Enums;
 
 namespace LocalMimu.Models;
 
 public class AudioSession : IDisposable
 {
-    public const int SampleRate = 8000;
-    public const int FrameSamples = 160;
+    public const int SampleRate = 48000;
+    public const int FrameSamples = 960;
     public const int BufferCount = 8;
     volatile bool IsMuted;
     public readonly RTCPeerConnection _rtcConn;
@@ -62,7 +64,7 @@ public class AudioSession : IDisposable
     {
         try
         {
-            
+
             ALDevice playbackDevice = ALC.OpenDevice(null);
             ALContext context = ALContext.Null;
             int source = 0;
@@ -87,12 +89,18 @@ public class AudioSession : IDisposable
             }
             try
             {
-                short[] micPcm = new short[FrameSamples];
                 byte[] encodedRtp = new byte[FrameSamples];
 
+                var encoder = OpusCodecFactory.CreateEncoder(SampleRate, 1, OpusApplication.OPUS_APPLICATION_VOIP);
+                encoder.Bitrate = 32000;
+                var decoder = OpusCodecFactory.CreateDecoder(SampleRate, 1);
+
+                short[] micPcm = new short[FrameSamples];
+                byte[] opusOutBuffer = new byte[512];
+                short[] playPcm = new short[FrameSamples];
+                Console.WriteLine($"[AUDIO] Старт петли! Play={playbackDevice != ALDevice.Null}, Mic={captureDevice != ALCaptureDevice.Null}");
                 while (!_cts.IsCancellationRequested)
                 {
-                    Console.WriteLine($"[AUDIO] Старт петли! Play={playbackDevice != ALDevice.Null}, Mic={captureDevice != ALCaptureDevice.Null}");
                     bool didWork = false;
                     if (captureDevice != ALCaptureDevice.Null)
                     {
@@ -100,12 +108,9 @@ public class AudioSession : IDisposable
                         if (availableSamples >= FrameSamples)
                         {
                             ALC.CaptureSamples(captureDevice, micPcm, FrameSamples);
-                            for (int i = 0; i < FrameSamples; i++)
-                            {
-                                short sample = IsMuted ? (short)0 : micPcm[i];
-                                encodedRtp[i] = MuLawEncoder.LinearToMuLawSample(sample);
-                            }
-                            _rtcConn.SendAudio((uint)FrameSamples, encodedRtp);
+                            if (IsMuted) Array.Clear(micPcm, 0, FrameSamples);
+                            int encodedLen = encoder.Encode(micPcm.AsSpan(), FrameSamples, opusOutBuffer.AsSpan(), opusOutBuffer.Length);
+                            _rtcConn.SendAudio((uint)FrameSamples, opusOutBuffer.AsSpan(0, encodedLen).ToArray());
                             didWork = true;
                         }
                     }
@@ -120,11 +125,7 @@ public class AudioSession : IDisposable
                     }
                     while (freeBuffers.Count > 0 && _incomingQueue.TryDequeue(out byte[]? payload))
                     {
-                        short[] playPcm = new short[payload.Length];
-                        for (int i = 0; i < payload.Length; i++)
-                        {
-                            playPcm[i] = MuLawDecoder.MuLawToLinearSample(payload[i]);
-                        }
+                        int decodedSamples = decoder.Decode(payload.AsSpan(), playPcm.AsSpan(), FrameSamples, false);
                         int bufId = freeBuffers.Dequeue();
 
                         AL.BufferData(bufId, ALFormat.Mono16, playPcm, SampleRate);
