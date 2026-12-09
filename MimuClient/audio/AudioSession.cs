@@ -49,7 +49,6 @@ public class AudioSession : IDisposable
 
     private void OnRtpPacketReceived(IPEndPoint rem, SDPMediaTypesEnum media, RTPPacket packet)
     {
-        Console.WriteLine($"[AUDIO RTP] media={media}, len={packet.Payload?.Length}");
         if (media != SDPMediaTypesEnum.audio || packet.Payload == null || packet.Payload.Length == 0)
         {
             return;
