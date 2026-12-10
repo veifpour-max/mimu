@@ -203,6 +203,12 @@ public class NetworkService
 
 
     }
+    public async Task UpdatePublicKeyAsync(string publicKey)
+    {
+        var packet = new NetworkPacket(PacketType.UpdatePublicKey, publicKey);
+        await SendAndWaitAsync(packet);
+    }
+
     public async Task SendCallSignalAsync(PacketType type, CallSignalPayload payload)
     {
         var ser = Deser.SerJson(payload);

@@ -96,6 +96,21 @@ public class UsersRepository
         return reqKey;
     }
 
+    public async Task UpdatePublicKeyAsync(Guid id, string publicKey)
+    {
+        const string query = "UPDATE Users SET PublicKey = @publickey WHERE Id = @id;";
+        using (var connection = new SqliteConnection(_sqlPath))
+        {
+            await connection.OpenAsync();
+            using (var command = new SqliteCommand(query, connection))
+            {
+                command.Parameters.AddWithValue("@publickey", publicKey);
+                command.Parameters.AddWithValue("@id", id.ToString());
+                await command.ExecuteNonQueryAsync();
+            }
+        }
+    }
+
     public async Task<User?> FindByUsername(string username)
     {
         using (var connection = new SqliteConnection(_sqlPath))

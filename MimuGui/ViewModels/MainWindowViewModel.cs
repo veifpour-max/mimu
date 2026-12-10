@@ -11,6 +11,7 @@ using System.Globalization;
 using Avalonia.Platform.Storage;
 using System.IO;
 using System.Net.Http;
+using System.Security.Cryptography;
 using Avalonia;
 using Avalonia.Controls.ApplicationLifetimes;
 
@@ -229,13 +230,20 @@ public partial class MainWindowViewModel : ViewModelBase
                     try
                     {
                         StatusMessage = "1 условие пройдено";
-                        if (SelectedUser == null || string.IsNullOrWhiteSpace(SelectedUser.PublicKey))
+                        if (SelectedUser == null)
+                        {
+                            StatusMessage = "Собеседник не выбран!";
+                            return;
+                        }
+                        await FetchPublicKeyAsync(SelectedUser);
+                        if (string.IsNullOrWhiteSpace(SelectedUser.PublicKey))
                         {
                             StatusMessage = "У собеседника нет ключа!";
+                            return;
                         }
                         StatusMessage = "2 условие пройдено";
 
-                        if (_crypto != null && SelectedUser?.PublicKey != null)
+                        if (_crypto != null)
                         {
                             var sharedSecret = _crypto.GetSharedSecret(SelectedUser.PublicKey);
 
@@ -296,10 +304,9 @@ public partial class MainWindowViewModel : ViewModelBase
 
                                 if (_crypto != null)
                                 {
-                                    var encryptedBytes = _crypto.Encrypt(fileMeta, sharedSecret);
-                                    msg.Text = Deser.SerJson(encryptedBytes);
+                                    msg.Text = Deser.SerJson(_crypto.Encrypt(originalText, sharedSecret));
                                 }
-                                await _localMessages.SaveMessagesAsync(msg);
+                                await _localMessages.SaveMessagesAsync(CreateLocalMessageCopy(msg, originalText));
                                 var serMsg = Deser.SerJson(msg);
                                 var packet = new NetworkPacket(PacketType.ChatMessage, serMsg);
                                 var displayMsg = new Message(originalText, _myId, SelectedUser.Id, MessageType.File);
@@ -405,9 +412,18 @@ public partial class MainWindowViewModel : ViewModelBase
             if (privateKey != null)
             {
                 _crypto = new CryptoEngine();
-                _crypto.LoadMyPrivateKey(privateKey);
+                try
+                {
+                    _crypto.LoadMyPrivateKey(privateKey);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(privateKey);
+                }
             }
             else throw new Exception("Критическая ошибка! Приватный ключ не найден.");
+
+            await EnsurePublicKeyUploadedAsync();
 
             var result = await _net.SendAndWaitAsync(new NetworkPacket(PacketType.GetChats, _myId.ToString()));
             var chats = Deser.DeserJson<List<User>>(result);
@@ -436,6 +452,8 @@ public partial class MainWindowViewModel : ViewModelBase
         }
     }
 
+
+    private const string UndecryptableMessageText = "Не удалось расшифровать сообщение";
 
     private readonly NetworkService _net = new NetworkService();
     private CallService? _callService;
@@ -989,15 +1007,14 @@ public partial class MainWindowViewModel : ViewModelBase
         if (string.IsNullOrEmpty(user.PublicKey))
             await FetchPublicKeyAsync(user);
 
-        if (_crypto != null && !string.IsNullOrEmpty(user.PublicKey))
+        var decryptedText = TryDecryptMessageText(msg, null, user.PublicKey);
+        if (decryptedText != null)
         {
-            var encryptedPayload = Deser.DeserJson<EncryptedPayload>(msg.Text);
-            if (encryptedPayload != null)
-            {
-                byte[] sharedSecret = _crypto.GetSharedSecret(user.PublicKey);
-                string decryptedText = _crypto.Decrypt(encryptedPayload, sharedSecret);
-                msg.Text = decryptedText;
-            }
+            msg.Text = decryptedText;
+        }
+        else if (Deser.DeserJson<EncryptedPayload>(msg.Text ?? string.Empty) != null)
+        {
+            msg.Text = UndecryptableMessageText;
         }
         Dispatcher.UIThread.Post(() =>
         {
@@ -1032,53 +1049,38 @@ public partial class MainWindowViewModel : ViewModelBase
     }
     public async Task LoadChatHistory(Guid targetId)
     {
-        byte[] secret = null;
         try
         {
+            string? peerPublicKey = SelectedUser?.PublicKey;
+            var localById = new Dictionary<Guid, Message>();
             if (_myId != Guid.Empty)
             {
                 StatusMessage = $"Загрузка чата с @{SelectedUser?.Username}...";
 
                 var resultFromLoading = await _localMessages.GetChatHistoryAsync(_myId, targetId);
-
-                if (_crypto != null && SelectedUser?.PublicKey != null)
-                {
-                    secret = _crypto.GetSharedSecret(SelectedUser.PublicKey);
-                }
-                else
+                localById = resultFromLoading.ToDictionary(m => m.Id);
+                if (_crypto == null || string.IsNullOrWhiteSpace(peerPublicKey))
                 {
                     StatusMessage = "Публичный ключ собеседника не найден!";
                 }
-                if (resultFromLoading != null)
+
+                Dispatcher.UIThread.Post(() =>
                 {
-                    Dispatcher.UIThread.Post(() =>
+                    ChatMessages.Clear();
+                    foreach (var c in resultFromLoading)
                     {
-                        ChatMessages.Clear();
-                        foreach (var c in resultFromLoading)
+                        var decrypted = TryDecryptMessageText(c, null, peerPublicKey);
+                        if (decrypted != null)
                         {
-                            var desered = Deser.DeserJson<EncryptedPayload>(c.Text);
-                            if (desered != null && _crypto != null)
-                            {
-                                secret = _crypto.GetSharedSecret(SelectedUser.PublicKey);
-                                try
-                                {
-                                    var decrypting = _crypto.Decrypt(desered, secret);
-                                    c.Text = decrypting;
-                                }
-                                catch (Exception ex)
-                                {
-                                    StatusMessage = $"Не удалось дешифровать сообщение! {ex.Message}";
-                                }
-                                finally
-                                {
-                                    ChatMessages.Add(c);
-                                }
-
-
-                            }
+                            c.Text = decrypted;
                         }
-                    });
-                }
+                        else if (Deser.DeserJson<EncryptedPayload>(c.Text ?? string.Empty) != null)
+                        {
+                            c.Text = UndecryptableMessageText;
+                        }
+                        ChatMessages.Add(c);
+                    }
+                });
             }
             var joinedStr = string.Join("|", _myId, targetId);
             var packet = new NetworkPacket(PacketType.GetChatsHistory, joinedStr);
@@ -1092,28 +1094,23 @@ public partial class MainWindowViewModel : ViewModelBase
                 {
                     await _localMessages.SaveMessagesAsync(msg);
                 }
-                Dispatcher.UIThread.Post(async () =>
+                Dispatcher.UIThread.Post(() =>
                 {
                     ChatMessages.Clear();
                     foreach (var msg in history)
                     {
-                        var desering = Deser.DeserJson<EncryptedPayload>(msg.Text);
-                        if (_crypto != null && desering != null)
+                        localById.TryGetValue(msg.Id, out var localCopy);
+                        var decrypted = TryDecryptMessageText(msg, localCopy, peerPublicKey);
+                        if (decrypted != null)
                         {
-                            secret = _crypto.GetSharedSecret(SelectedUser.PublicKey);
-                            try
-                            {
-                                var decrypting = _crypto?.Decrypt(desering, secret);
-                                msg.Text = decrypting;
-                            }
-                            catch
-                            {
-                                StatusMessage = "Не удалось расшифровать сообщения из истории";
-                            }
+                            msg.Text = decrypted;
+                        }
+                        else if (Deser.DeserJson<EncryptedPayload>(msg.Text ?? string.Empty) != null)
+                        {
+                            msg.Text = UndecryptableMessageText;
                         }
                         ChatMessages.Add(msg);
                     }
-
                 });
 
                 StatusMessage = $"Чат с @{SelectedUser?.Username}";
@@ -1524,12 +1521,20 @@ public partial class MainWindowViewModel : ViewModelBase
                 if (privateKey != null)
                 {
                     _crypto = new CryptoEngine();
-                    _crypto.LoadMyPrivateKey(privateKey);
+                    try
+                    {
+                        _crypto.LoadMyPrivateKey(privateKey);
+                    }
+                    finally
+                    {
+                        CryptographicOperations.ZeroMemory(privateKey);
+                    }
                 }
                 else
                 {
                     StatusMessage = $"Критическая ошибка! Приватный ключ не найден. Чат невозможен";
                 }
+                await EnsurePublicKeyUploadedAsync();
                 _sessionManager.SaveSession(user.Username, Password, user.Id, _config.ServerIp);
                 StatusMessage = $"Добро пожаловать, {user.Username}";
                 _net.StartListening();
@@ -1603,13 +1608,12 @@ public partial class MainWindowViewModel : ViewModelBase
             {
                 ActiveChats.Add(SelectedUser);
             }
+            await FetchPublicKeyAsync(SelectedUser);
             var msg = new Message(NewMessageText, _myId, SelectedUser.Id, MessageType.Text);
             var originalText = NewMessageText;
             if (_crypto != null && !string.IsNullOrEmpty(SelectedUser.PublicKey))
             {
-                byte[] sharedSecret = _crypto.GetSharedSecret(SelectedUser.PublicKey);
-                EncryptedPayload ec = _crypto.Encrypt(NewMessageText, sharedSecret);
-                msg.Text = Deser.SerJson(ec);
+                msg.Text = Deser.SerJson(EncryptForPeer(originalText, SelectedUser.PublicKey));
             }
             else
             {
@@ -1621,7 +1625,7 @@ public partial class MainWindowViewModel : ViewModelBase
                 return;
             }
             msg.Status = MessageStatus.Pending;
-            await _localMessages.SaveMessagesAsync(msg);
+            await _localMessages.SaveMessagesAsync(CreateLocalMessageCopy(msg, originalText));
             var sering = Deser.SerJson(msg);
             var newPacket = new NetworkPacket(PacketType.ChatMessage, sering);
             await _net.SendPacket(newPacket);
@@ -1651,6 +1655,139 @@ public partial class MainWindowViewModel : ViewModelBase
 
         await LoadChatHistory(user.Id);
     }
+    private async Task EnsurePublicKeyUploadedAsync()
+    {
+        if (_crypto == null || !_crypto.NeedsPublicKeyUpload)
+        {
+            return;
+        }
+
+        var pendingPrivateKey = _crypto.ExportMyPrivateKey();
+        try
+        {
+            _sessionManager.SavePrivateKey(pendingPrivateKey);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(pendingPrivateKey);
+        }
+
+        _net.StartListening();
+        try
+        {
+            await _net.UpdatePublicKeyAsync(_crypto.GetMyPublicKeyBase64());
+            _crypto.MarkPublicKeyUploaded();
+            var updatedPrivateKey = _crypto.ExportMyPrivateKey();
+            try
+            {
+                _sessionManager.SavePrivateKey(updatedPrivateKey);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(updatedPrivateKey);
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось обновить публичный ключ: {ex.Message}";
+        }
+    }
+
+    private EncryptedPayload EncryptForPeer(string plainText, string peerPublicKey)
+    {
+        byte[] sharedSecret = _crypto!.GetSharedSecret(peerPublicKey);
+        try
+        {
+            return _crypto.Encrypt(plainText, sharedSecret);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(sharedSecret);
+        }
+    }
+
+    private EncryptedPayload EncryptForSelf(string plainText)
+    {
+        byte[] sharedSecret = _crypto!.GetSharedSecret(_crypto.GetMyPublicKeyBase64());
+        try
+        {
+            return _crypto.Encrypt(plainText, sharedSecret);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(sharedSecret);
+        }
+    }
+
+    private Message CreateLocalMessageCopy(Message source, string plainText)
+    {
+        var copy = new Message(plainText, source.SenderID, source.ReceiverID, source.Type)
+        {
+            Id = source.Id,
+            SentAt = source.SentAt,
+            Status = source.Status
+        };
+
+        if (_crypto != null)
+        {
+            copy.Text = Deser.SerJson(EncryptForSelf(plainText));
+        }
+
+        return copy;
+    }
+
+    private string? TryDecryptMessageText(Message message, Message? localCopy, string? peerPublicKey)
+    {
+        if (_crypto == null)
+        {
+            return null;
+        }
+
+        var source = message.SenderID == _myId && localCopy != null ? localCopy : message;
+        EncryptedPayload? payload;
+        try
+        {
+            payload = Deser.DeserJson<EncryptedPayload>(source.Text ?? string.Empty);
+        }
+        catch
+        {
+            return null;
+        }
+
+        if (payload == null)
+        {
+            return ReferenceEquals(source, message) ? null : source.Text;
+        }
+
+        try
+        {
+            var nonce = Convert.FromBase64String(payload.NonceBase64);
+            if (nonce.Length != 12)
+            {
+                return _crypto.Decrypt(payload, Array.Empty<byte>());
+            }
+
+            if (string.IsNullOrWhiteSpace(peerPublicKey))
+            {
+                return null;
+            }
+
+            byte[] sharedSecret = _crypto.GetSharedSecret(peerPublicKey);
+            try
+            {
+                return _crypto.Decrypt(payload, sharedSecret);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(sharedSecret);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private async Task FetchPublicKeyAsync(User user)
     {
         try

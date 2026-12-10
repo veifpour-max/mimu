@@ -504,3 +504,9 @@ $RECYCLE.BIN/
 
 # Vim temporary swap files
 *.swp
+
+# Local .NET SDK
+.dotnet/
+
+# Project SDK pin
+!global.json

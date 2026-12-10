@@ -422,6 +422,32 @@ async Task HandleClientAsync(TcpClient client, MessagesRepository messagesReposi
                 var serSend = Deser.SerJson(send);
                 await connection.SendAsync(serSend);
             }
+            else if (msg != null && msg.Type == PacketType.UpdatePublicKey)
+            {
+                bool validKey = false;
+                try
+                {
+                    byte[] key = Convert.FromBase64String(msg.PayLoad ?? "");
+                    validKey = key.Length >= 32 && key.Length <= 8192;
+                }
+                catch (FormatException)
+                {
+                    validKey = false;
+                }
+
+                if (!validKey)
+                {
+                    var invalid = new NetworkPacket(PacketType.ServerResponse, "ERROR|INVALID_PAYLOAD");
+                    invalid.RequestId = msg.RequestId;
+                    await connection.SendAsync(Deser.SerJson(invalid));
+                    continue;
+                }
+
+                await repo.UpdatePublicKeyAsync(assignedId, msg.PayLoad!);
+                var updated = new NetworkPacket(PacketType.ServerResponse, "OK");
+                updated.RequestId = msg.RequestId;
+                await connection.SendAsync(Deser.SerJson(updated));
+            }
             else if (msg != null && msg.Type == PacketType.RequestUploadUrl)
             {
                 Console.WriteLine($"Распарсил пакет. Type в цифрах: {(int)msg.Type}. Type в тексте: {msg.Type}");
