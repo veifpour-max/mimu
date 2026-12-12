@@ -25,7 +25,8 @@ public enum PacketType
     CallAnswer,
     IceCandidate,
     CallHangup,
-    UpdatePublicKey
+    UpdatePublicKey,
+    AckGroupKey
 }
 
 public class NetworkPacket

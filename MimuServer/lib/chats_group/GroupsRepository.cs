@@ -119,7 +119,7 @@ public class GroupsRepository
                         var name = reader.GetString(1);
                         var ownerId = Guid.Parse(reader.GetString(2));
 
-                        var payload = new GroupChat() { Id = id, Name = name, OwnerId = ownerId, Members = new List<Guid>()};
+                        var payload = new GroupChat() { Id = id, Name = name, OwnerId = ownerId, Members = new List<Guid>() };
                         resultGroups.Add(payload);
                     }
 
@@ -145,6 +145,63 @@ public class GroupsRepository
         return resultGroups;
 
 
+    }
+
+    public async Task SavePendingKeyAsync(GroupKeyPayload key)
+    {
+        var query = "INSERT INTO PendingGroupKeys (GroupId, SenderId, TargetUserId, EncryptedKey, CreatedAt) VALUES (@GroupId, @SenderId, @TargetUserId, @EncryptedKey, @CreatedAt) ON CONFLICT(GroupId, SenderId, TargetUserId) DO UPDATE SET EncryptedKey = excluded.EncryptedKey, CreatedAt = excluded.CreatedAt";
+        using (var conn = new SqliteConnection(ConnectionPath))
+        {
+            await conn.OpenAsync();
+            using (var command = new SqliteCommand(query, conn))
+            {
+                command.Parameters.AddWithValue("@GroupId", key.GroupId.ToString());
+                command.Parameters.AddWithValue("@SenderId", key.SenderId.ToString());
+                command.Parameters.AddWithValue("@TargetUserId", key.TargetUserId.ToString());
+                command.Parameters.AddWithValue("@EncryptedKey", key.EncryptedSenderKeyBase64);
+                command.Parameters.AddWithValue("@CreatedAt", DateTime.Now);
+
+                await command.ExecuteNonQueryAsync();
+            }
+        }
+    }
+    public async Task<List<GroupKeyPayload>> GetPendingKeysForUserAsync(Guid targetUserId)
+    {
+        var result = new List<GroupKeyPayload>();
+        var query = "SELECT GroupId, SenderId, TargetUserId, EncryptedKey, CreatedAt FROM PendingGroupKeys WHERE TargetUserId = @targetUserId";
+        using (var conn = new SqliteConnection(ConnectionPath))
+        {
+            await conn.OpenAsync();
+            using (var command = new SqliteCommand(query, conn))
+            {
+                command.Parameters.AddWithValue("@targetUserId", targetUserId.ToString());
+                using (var reader = await command.ExecuteReaderAsync())
+                {
+                    while (await reader.ReadAsync())
+                    {
+                        var answer = new GroupKeyPayload() { GroupId = Guid.Parse(reader.GetString(0)), SenderId = Guid.Parse(reader.GetString(1)), TargetUserId = Guid.Parse(reader.GetString(2)), EncryptedSenderKeyBase64 = reader.GetString(3) };
+                        result.Add(answer);
+                    }
+                }
+            }
+        }
+        return result;
+    }
+    public async Task DeletePendingKeyAsync(Guid groupId, Guid senderId, Guid targetUserId)
+    {
+        var query = "DELETE FROM PendingGroupKeys WHERE GroupId = @GroupId AND SenderId = @SenderId AND TargetUserId = @TargetUserId";
+        using (var conn = new SqliteConnection(ConnectionPath))
+        {
+            await conn.OpenAsync();
+            using (var command = new SqliteCommand(query, conn))
+            {
+                command.Parameters.AddWithValue("@GroupId", groupId.ToString());
+                command.Parameters.AddWithValue("@SenderId", senderId.ToString());
+                command.Parameters.AddWithValue("@TargetUserId", targetUserId.ToString());
+
+                await command.ExecuteNonQueryAsync();
+            }
+        }
     }
 
 }

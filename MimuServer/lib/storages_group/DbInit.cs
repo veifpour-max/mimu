@@ -63,7 +63,24 @@ public static class DbInitializer
             FOREIGN KEY(SenderId) REFERENCES Users(Id),
             FOREIGN KEY(GroupId) REFERENCES Groups(Id)
             )";
-
+            var createPendingGroupKeysTable = @"
+            CREATE TABLE IF NOT EXISTS PendingGroupKeys (
+            GroupId TEXT NOT NULL,
+            SenderId TEXT NOT NULL,
+            TargetUserId TEXT NOT NULL,
+            EncryptedKey TEXT NOT NULL,
+            CreatedAt TEXT NOT NULL,
+            PRIMARY KEY (GroupId, SenderId, TargetUserId)
+            )";
+            var createIndexForPendingKeys = @"CREATE INDEX IF NOT EXISTS idx_pending_keys_target ON PendingGroupKeys(TargetUserId)";
+            using (var command = new SqliteCommand(createPendingGroupKeysTable, connection))
+            {
+                await command.ExecuteNonQueryAsync();
+            }
+            using(var command = new SqliteCommand(createIndexForPendingKeys, connection))
+            {
+                await command.ExecuteNonQueryAsync();
+            }
             using (var command = new SqliteCommand(createUsersTable, connection))
             {
                 await command.ExecuteNonQueryAsync();

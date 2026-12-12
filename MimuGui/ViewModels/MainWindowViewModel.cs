@@ -1486,6 +1486,10 @@ public partial class MainWindowViewModel : ViewModelBase
             byte[] cleanKey = _crypto.DecryptBytesToBytes(encryptedKey, sharedSecret);
             _vault.KeyWrite(payload.GroupId, payload.SenderId, cleanKey);
 
+            var ser = Deser.SerJson(payload);
+            var packetToServer = new NetworkPacket(PacketType.AckGroupKey, ser);
+            await _net.SendPacket(packetToServer);
+
             if (SelectedGroup?.Id == payload.GroupId)
             {
                 _ = LoadGroupHistory(payload.GroupId);
