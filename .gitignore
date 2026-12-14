@@ -509,4 +509,4 @@ $RECYCLE.BIN/
 .dotnet/
 
 # Project SDK pin
-!global.json
+global.json
