@@ -1,9 +1,6 @@
 using System.Security.Cryptography;
 using System;
 using System.IO;
-using Microsoft.AspNetCore.DataProtection;
-using System.Runtime.Intrinsics.Arm;
-using Avalonia.Animation.Easings;
 using System.Threading.Tasks;
 using System.Linq;
 
@@ -13,10 +10,6 @@ public class SessionManager
 {
     private readonly string _filePath;
     private readonly string _keyPath;
-
-    private CryptoEngine _crypto;
-
-    private readonly IDataProtector _protector;
 
     public SessionManager()
     {
@@ -139,10 +132,6 @@ public class SessionManager
             File.Delete(_filePath);
         }
     }
-
-    // Вызывать только когда сервер точно НЕ зарегистрировал аккаунт
-    // (явный отказ, а не потерянный ответ): иначе аккаунт-сирота на сервере
-    // останется без приватного ключа навсегда
     public void DeletePrivateKey()
     {
         if (File.Exists(_keyPath))

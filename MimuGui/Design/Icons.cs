@@ -12,6 +12,7 @@ public static class Icons
     private static readonly Dictionary<string, Geometry?> Cache = new();
 
     public static Geometry? Add => Load("plus");
+    public static Geometry? Back => Load("arrow-left");
     public static Geometry? Attach => Load("paperclip");
     public static Geometry? Group => Load("users");
     public static Geometry? Close => Load("x");

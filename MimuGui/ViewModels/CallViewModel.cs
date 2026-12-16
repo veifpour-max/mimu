@@ -184,6 +184,7 @@ public class CallViewModel : ViewModelBase
         catch
         {
             try { await _call.HangupAsync("ERROR"); } catch { }
+            Reset();
             ShowToast("Не удалось принять звонок");
         }
     }

@@ -24,6 +24,8 @@ namespace MimuGui.Views;
 public partial class MainWindow : Window
 {
     private readonly MainWindowViewModel _vm;
+    private ListBox _chat = null!;
+    private bool _scrollScheduled;
 
     public MainWindow(MainWindowViewModel viewModel)
     {
@@ -31,17 +33,44 @@ public partial class MainWindow : Window
         _vm.StorageService = new WindowStorageService(this);
         DataContext = _vm;
         BuildUI();
-        _vm.ChatMessages.CollectionChanged += (s, e) =>
+        _vm.ChatItems.CollectionChanged += (_, e) =>
         {
-            if (_vm.ChatItems.Count == 0) return;
-
-            var lastItem = _vm.ChatItems[^1];
-
-            Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+            if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Add)
             {
-                _chat.ScrollIntoView(lastItem);
-            }, Avalonia.Threading.DispatcherPriority.Loaded);
+                ScheduleScrollToBottom();
+            }
         };
+        AddHandler(InputElement.KeyDownEvent, OnWindowKeyDown, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+    }
+
+    private void OnWindowKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && _vm.GoBack())
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void ScheduleScrollToBottom()
+    {
+        if (_scrollScheduled) return;
+        _scrollScheduled = true;
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            _scrollScheduled = false;
+            if (_vm.ChatItems.Count == 0) return;
+            _chat.ScrollIntoView(_vm.ChatItems[^1]);
+        }, Avalonia.Threading.DispatcherPriority.Loaded);
+    }
+
+    private static void SubmitOnEnter(TextBox textBox, Func<Task> submit)
+    {
+        textBox.AddHandler(InputElement.KeyDownEvent, (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            e.Handled = true;
+            _ = submit();
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
     }
 
     private class WindowStorageService : IStorageService
@@ -66,8 +95,6 @@ public partial class MainWindow : Window
             return null;
         }
     }
-
-    public ListBox _chat { get; set; }
 
     private Control BuildPlusButton()
     {
@@ -149,7 +176,7 @@ public partial class MainWindow : Window
                 new TextBox
                 {
                     Width = 300,
-                    Watermark = "Как вы назовете свою группу?",
+                    PlaceholderText = "Как вы назовете свою группу?",
                     Background = Palette.SurfaceContainerLowest,
                     Foreground = Palette.OnSurface,
                     [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.NewGroupName)) { Mode = BindingMode.TwoWay }
@@ -163,7 +190,7 @@ public partial class MainWindow : Window
                         new TextBox
                         {
                             Width = 220,
-                            Watermark = "Username добавляемого",
+                            PlaceholderText = "Username добавляемого",
                             Background = Palette.SurfaceContainerLowest,
                             Foreground = Palette.OnSurface,
                             [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.DraftSearchText)) { Mode = BindingMode.TwoWay }
@@ -197,6 +224,14 @@ public partial class MainWindow : Window
                         }
                     )
                 },
+                new TextBlock
+                {
+                    [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.StatusMessage)),
+                    Foreground = Palette.OnSurfaceVariant,
+                    FontSize = 11,
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxWidth = 300
+                },
                 new Button
                 {
                     Width = 300,
@@ -209,9 +244,35 @@ public partial class MainWindow : Window
             }
         };
 
-        return new Border
+        var scrim = new Border { Background = Brush.Parse("#99000000") };
+        scrim.PointerPressed += (_, _) => _vm.ToggleGroupMenu();
+
+        return new Panel
         {
-            [!Border.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.IsGroupMenuVisible)),
+            [!Panel.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.IsGroupMenuVisible)),
+            Children =
+            {
+                scrim,
+                new Border
+                {
+                    Background = Palette.SurfaceContainer,
+                    BorderBrush = Palette.OutlineVariant,
+                    BorderThickness = new Avalonia.Thickness(1),
+                    CornerRadius = new Avalonia.CornerRadius(12),
+                    Padding = new Avalonia.Thickness(16),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Child = content
+                }
+            }
+        };
+    }
+
+    private Control BuildServerConfigMenu()
+    {
+        var card = new Border
+        {
+            Width = 300,
             Background = Palette.SurfaceContainer,
             BorderBrush = Palette.OutlineVariant,
             BorderThickness = new Avalonia.Thickness(1),
@@ -219,7 +280,73 @@ public partial class MainWindow : Window
             Padding = new Avalonia.Thickness(16),
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Child = content
+            Child = new StackPanel
+            {
+                Spacing = 10,
+                Children =
+                {
+                    new TextBlock
+                    {
+                        Text = "Настройки сервера",
+                        FontSize = 16,
+                        FontWeight = FontWeight.Bold,
+                        Foreground = Palette.OnSurface
+                    },
+                    new TextBox
+                    {
+                        [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.ServerIp)) { Mode = BindingMode.TwoWay },
+                        PlaceholderText = "Айпи сервера",
+                        Background = Palette.SurfaceContainerLowest,
+                        Foreground = Palette.OnSurface
+                    },
+                    new TextBox
+                    {
+                        [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.ServerPort)) { Mode = BindingMode.TwoWay },
+                        PlaceholderText = "Порт сервера",
+                        Background = Palette.SurfaceContainerLowest,
+                        Foreground = Palette.OnSurface
+                    },
+                    new CheckBox
+                    {
+                        Content = "Только через TURN",
+                        FontSize = 11,
+                        Foreground = Palette.OnSurfaceVariant,
+                        [!CheckBox.IsCheckedProperty] = new Binding(nameof(MainWindowViewModel.ForceTurnRelay)) { Mode = BindingMode.TwoWay }
+                    },
+                    new TextBlock
+                    {
+                        [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.StatusMessage)),
+                        Foreground = Palette.OnSurfaceVariant,
+                        FontSize = 11,
+                        TextWrapping = TextWrapping.Wrap,
+                        MaxWidth = 268
+                    },
+                    new Button
+                    {
+                        Content = "Сохранить",
+                        Height = 32,
+                        Background = Palette.OnSurface,
+                        Foreground = Palette.Background,
+                        HorizontalContentAlignment = HorizontalAlignment.Center,
+                        [!Button.CommandProperty] = new Binding(nameof(MainWindowViewModel.ApplyServerConfig))
+                    }
+                }
+            }
+        };
+
+        var scrim = new Border { Background = Brush.Parse("#99000000") };
+        scrim.PointerPressed += (_, _) =>
+        {
+            if (_vm.IsServerConfigMenuVisible)
+            {
+                _vm.ToggleServerConfigMenu();
+            }
+        };
+
+        return new Panel
+        {
+            [!Panel.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.IsServerConfigMenuVisible)),
+            Children = { scrim, card }
         };
     }
 
@@ -440,6 +567,22 @@ public partial class MainWindow : Window
 
     private void BuildUI()
     {
+        var messageAlignment = new MessageConvertor(_vm);
+        var bubbleColor = new BubbleColorConverter(_vm);
+        var bubbleRadius = new BubbleRadiusConvertor(_vm);
+        var authorVisibility = new AuthorVisibilityConverter(_vm);
+        var timeConverter = new TimeConverter();
+        var statusIcon = new StatusIconConverter();
+        var lastMessageTick = new LastMessageTickConverter(_vm);
+        var lastMessageTime = new LastMessageTimeConverter(_vm);
+        var ownMessageVisibility = new FuncValueConverter<Guid, bool>(id => id == _vm.MyId);
+        var isFileMessage = new FuncValueConverter<MessageType, bool>(type => type == MessageType.File);
+        var isUnread = new FuncValueConverter<int, bool>(count => count > 0);
+        var isNotUploading = new FuncValueConverter<bool, bool>(value => !value);
+        var isNotBusy = new FuncValueConverter<bool, bool>(value => !value);
+        var initialConverter = new FuncValueConverter<string?, string>(name =>
+            string.IsNullOrWhiteSpace(name) ? "?" : char.ToUpperInvariant(name.Trim()[0]).ToString());
+
         _chat = new ListBox()
         {
             [Grid.RowProperty] = 1,
@@ -497,10 +640,7 @@ public partial class MainWindow : Window
                     Spacing = 4,
                     Margin = Avalonia.Thickness.Parse("0, 5, 0, 0"),
                     HorizontalAlignment = HorizontalAlignment.Center,
-                    [!StackPanel.IsVisibleProperty] = new Binding("Type")
-                    {
-                        Converter = new Avalonia.Data.Converters.FuncValueConverter<MessageType, bool>(type => type == MessageType.File)
-                    },
+                    [!StackPanel.IsVisibleProperty] = new Binding("Type") { Converter = isFileMessage },
                     Children = { downloadBtn, downloadProgress, openFolderBtn }
                 };
 
@@ -529,16 +669,23 @@ public partial class MainWindow : Window
                 openFolderBtn.Click += (sender, e) =>
                 {
                     if (downloadedPath == null) return;
-                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{downloadedPath}\"") { UseShellExecute = true });
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{downloadedPath}\"") { UseShellExecute = true });
+                    }
+                    catch
+                    {
+                        // Explorer may be unavailable; the file is already saved.
+                    }
                 };
 
                 return new Border()
                 {
-                    [!Border.BackgroundProperty] = new Binding("SenderID") { Converter = new BubbleColorConverter(_vm) },
-                    [!Border.CornerRadiusProperty] = new Binding("SenderID") { Converter = new BubbleRadiusConvertor(_vm) },
+                    [!Border.BackgroundProperty] = new Binding("SenderID") { Converter = bubbleColor },
+                    [!Border.CornerRadiusProperty] = new Binding("SenderID") { Converter = bubbleRadius },
                     Margin = Avalonia.Thickness.Parse("5"),
                     Padding = Avalonia.Thickness.Parse("10"),
-                    [!Border.HorizontalAlignmentProperty] = new Binding("SenderID") { Converter = new MessageConvertor(_vm) },
+                    [!Border.HorizontalAlignmentProperty] = new Binding("SenderID") { Converter = messageAlignment },
                     Child = new StackPanel()
                     {
                         Spacing = 4,
@@ -547,7 +694,7 @@ public partial class MainWindow : Window
                     new TextBlock()
                     {
                         [!TextBlock.TextProperty] = new Binding("SenderUsername"),
-                        [!TextBlock.IsVisibleProperty] = new Binding("SenderID") { Converter = new AuthorVisibilityConverter(_vm) },
+                        [!TextBlock.IsVisibleProperty] = new Binding("SenderID") { Converter = authorVisibility },
                         FontSize = 10,
                         FontWeight = FontWeight.SemiBold,
                         Foreground = Palette.OnSurfaceVariant
@@ -560,18 +707,15 @@ public partial class MainWindow : Window
                     },
                     new TextBlock()
                     {
-                        [!TextBlock.TextProperty] = new Binding("SentAt") {Converter = new TimeConverter()},
+                        [!TextBlock.TextProperty] = new Binding("SentAt") { Converter = timeConverter },
                         FontSize = 10,
                         Foreground = Palette.OnSurfaceVariant,
                         HorizontalAlignment = HorizontalAlignment.Right,
                     },
                     new Path()
                     {
-                        [!Path.DataProperty] = new Binding("Status") { Converter = new StatusIconConverter() },
-                        [!Path.IsVisibleProperty] = new Binding("SenderID")
-{
-    Converter = new Avalonia.Data.Converters.FuncValueConverter<Guid, bool>(id => id == _vm.MyId)
-},
+                        [!Path.DataProperty] = new Binding("Status") { Converter = statusIcon },
+                        [!Path.IsVisibleProperty] = new Binding("SenderID") { Converter = ownMessageVisibility },
                         Width = 12,
                         Height = 12,
                         Stretch = Stretch.Uniform,
@@ -588,6 +732,9 @@ public partial class MainWindow : Window
 
         this.Width = 800;
         this.Height = 600;
+        this.MinWidth = 680;
+        this.MinHeight = 480;
+        this.WindowStartupLocation = WindowStartupLocation.CenterScreen;
         this.Title = "LocalMimu";
 
         var sidebarList = new ListBox()
@@ -698,7 +845,16 @@ public partial class MainWindow : Window
                             CornerRadius = new Avalonia.CornerRadius(20),
                             Background = Palette.SurfaceContainerHighest,
                             VerticalAlignment = VerticalAlignment.Center,
-                            Margin = Avalonia.Thickness.Parse("0,0,10,0")
+                            Margin = Avalonia.Thickness.Parse("0,0,10,0"),
+                            Child = new TextBlock()
+                            {
+                                [!TextBlock.TextProperty] = new Binding("Username") { Converter = initialConverter },
+                                FontSize = 15,
+                                FontWeight = FontWeight.SemiBold,
+                                Foreground = Palette.OnSurfaceVariant,
+                                HorizontalAlignment = HorizontalAlignment.Center,
+                                VerticalAlignment = VerticalAlignment.Center
+                            }
                         },
                         new StackPanel()
                         {
@@ -732,7 +888,7 @@ public partial class MainWindow : Window
                                             [!Path.DataProperty] = new MultiBinding
                                             {
                                                 Bindings = { new Binding("Id"), new Binding("LastMessageText") },
-                                                Converter = new LastMessageTickConverter(_vm)
+                                                Converter = lastMessageTick
                                             },
                                             Width = 12,
                                             Height = 12,
@@ -756,7 +912,7 @@ public partial class MainWindow : Window
                                     [!TextBlock.TextProperty] = new MultiBinding
                                     {
                                         Bindings = { new Binding("Id"), new Binding("LastMessageText") },
-                                        Converter = new LastMessageTimeConverter(_vm)
+                                        Converter = lastMessageTime
                                     },
                                     Foreground = Palette.OnSurfaceVariant,
                                     FontSize = 10,
@@ -770,7 +926,7 @@ public partial class MainWindow : Window
                                     Height = 20,
                                     HorizontalAlignment = HorizontalAlignment.Right,
                                     Margin = Avalonia.Thickness.Parse("0,3,0,0"),
-                                    [!Border.IsVisibleProperty] = new Binding("UnreadCount") { Converter = new Avalonia.Data.Converters.FuncValueConverter<int, bool>(count => count > 0) },
+                                    [!Border.IsVisibleProperty] = new Binding("UnreadCount") { Converter = isUnread },
                                     Child = new TextBlock()
                                     {
                                         [!TextBlock.TextProperty] = new Binding("UnreadCount"),
@@ -791,7 +947,7 @@ public partial class MainWindow : Window
 
         var callButton = new Button
         {
-            [Grid.ColumnProperty] = 1,
+            [Grid.ColumnProperty] = 2,
             Width = 38,
             Height = 38,
             Margin = new Avalonia.Thickness(0, 0, 10, 0),
@@ -816,6 +972,112 @@ public partial class MainWindow : Window
         };
         callButton.Click += (_, _) => _vm.StartCallWithSelectedUser();
 
+        var backButton = new Button
+        {
+            [Grid.ColumnProperty] = 0,
+            Width = 34,
+            Height = 34,
+            Margin = new Avalonia.Thickness(8, 0, 0, 0),
+            Padding = new Avalonia.Thickness(0),
+            Background = Brushes.Transparent,
+            CornerRadius = new Avalonia.CornerRadius(17),
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            [ToolTip.TipProperty] = "Назад (Esc)",
+            [AutomationProperties.NameProperty] = "Назад",
+            [!Button.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.IsChatOpen)),
+            Content = new Path
+            {
+                Data = Icons.Back,
+                Width = 18,
+                Height = 18,
+                Stretch = Stretch.Uniform,
+                Fill = Palette.OnSurfaceVariant
+            }
+        };
+        backButton.Click += (_, _) => _vm.GoBack();
+
+        var loginUsernameBox = new TextBox()
+        {
+            Width = 300,
+            PlaceholderText = "Введите username",
+            Background = Palette.SurfaceContainerLowest,
+            Foreground = Palette.OnSurface,
+            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.Username)) { Mode = BindingMode.TwoWay }
+        };
+        var loginPasswordBox = new TextBox()
+        {
+            Width = 300,
+            PlaceholderText = "Введите пароль",
+            Background = Palette.SurfaceContainerLowest,
+            Foreground = Palette.OnSurface,
+            PasswordChar = '*',
+            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.Password)) { Mode = BindingMode.TwoWay }
+        };
+        SubmitOnEnter(loginUsernameBox, () => _vm.OnLogClicked());
+        SubmitOnEnter(loginPasswordBox, () => _vm.OnLogClicked());
+
+        var regNameBox = new TextBox()
+        {
+            Width = 300,
+            PlaceholderText = "Введите отображаемое имя",
+            Background = Palette.SurfaceContainerLowest,
+            Foreground = Palette.OnSurface,
+            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.RegName)) { Mode = BindingMode.TwoWay }
+        };
+        var regUsernameBox = new TextBox()
+        {
+            Width = 300,
+            PlaceholderText = "Введите username",
+            Background = Palette.SurfaceContainerLowest,
+            Foreground = Palette.OnSurface,
+            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.RegUsername)) { Mode = BindingMode.TwoWay }
+        };
+        var regPasswordBox = new TextBox()
+        {
+            Width = 300,
+            PlaceholderText = "Введите пароль",
+            Background = Palette.SurfaceContainerLowest,
+            Foreground = Palette.OnSurface,
+            PasswordChar = '*',
+            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.RegPassword)) { Mode = BindingMode.TwoWay }
+        };
+        SubmitOnEnter(regNameBox, () => _vm.OnRegisterClick());
+        SubmitOnEnter(regUsernameBox, () => _vm.OnRegisterClick());
+        SubmitOnEnter(regPasswordBox, () => _vm.OnRegisterClick());
+
+        var searchBox = new TextBox()
+        {
+            [Grid.ColumnProperty] = 0,
+            PlaceholderText = "Поиск...",
+            Background = Palette.SurfaceContainerHigh,
+            BorderThickness = new Avalonia.Thickness(0),
+            CornerRadius = new Avalonia.CornerRadius(9),
+            Foreground = Palette.OnSurface,
+            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.SearchingText)) { Mode = BindingMode.TwoWay }
+        };
+        SubmitOnEnter(searchBox, () => _vm.SearchingUserAsync());
+
+        var messageBox = new TextBox()
+        {
+            AcceptsReturn = true,
+            [Grid.ColumnProperty] = 1,
+            PlaceholderText = "Написать сообщение...",
+            Background = Palette.SurfaceContainerHigh,
+            BorderThickness = new Avalonia.Thickness(0),
+            Foreground = Palette.OnSurface,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = Avalonia.Thickness.Parse("10")
+        };
+        messageBox[!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.NewMessageText)) { Mode = BindingMode.TwoWay };
+        messageBox.AddHandler(InputElement.KeyDownEvent, (_, e) =>
+        {
+            if (e.Key != Key.Enter || e.KeyModifiers.HasFlag(KeyModifiers.Shift)) return;
+            e.Handled = true;
+            _ = _vm.OnSendClicked();
+        }, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+
         this.Content = new Panel()
         {
             Background = Palette.Background,
@@ -835,23 +1097,8 @@ public partial class MainWindow : Window
                             FontSize = 20,
                             HorizontalAlignment = HorizontalAlignment.Center
                         },
-                        new TextBox()
-                        {
-                            Width = 300,
-                            Watermark = "Введите username",
-                            Background = Palette.SurfaceContainerLowest,
-                            Foreground = Palette.OnSurface,
-                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.Username)) { Mode = BindingMode.TwoWay }
-                        },
-                        new TextBox()
-                        {
-                            Width = 300,
-                            Watermark = "Введите пароль",
-                            Background = Palette.SurfaceContainerLowest,
-                            Foreground = Palette.OnSurface,
-                            PasswordChar='*',
-                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.Password)) { Mode = BindingMode.TwoWay }
-                        },
+                        loginUsernameBox,
+                        loginPasswordBox,
                         new Button()
                         {
                             Width = 150,
@@ -859,6 +1106,7 @@ public partial class MainWindow : Window
                             Background = Palette.OnSurface,
                             Foreground = Palette.Background,
                             [!Button.CommandProperty] = new Binding(nameof(MainWindowViewModel.OnLogClicked)),
+                            [!Button.IsEnabledProperty] = new Binding(nameof(MainWindowViewModel.IsAuthBusy)) { Converter = isNotBusy },
                             Content = "Войти",
                             HorizontalAlignment = HorizontalAlignment.Center,
                             HorizontalContentAlignment = HorizontalAlignment.Center,
@@ -881,7 +1129,7 @@ public partial class MainWindow : Window
                         new TextBlock()
                         {
                             [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.StatusMessage)),
-                            Foreground = Palette.Error,
+                            Foreground = Palette.OnSurfaceVariant,
                             HorizontalAlignment = HorizontalAlignment.Center,
                             FontSize = 14
                         }
@@ -901,31 +1149,9 @@ public partial class MainWindow : Window
                             FontSize = 20,
                             HorizontalAlignment = HorizontalAlignment.Center
                         },
-                        new TextBox()
-                        {
-                            Width = 300,
-                            Watermark = "Введите отображаемое имя",
-                            Background = Palette.SurfaceContainerLowest,
-                            Foreground = Palette.OnSurface,
-                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.RegName)) { Mode = BindingMode.TwoWay }
-                        },
-                        new TextBox()
-                        {
-                            Width = 300,
-                            Watermark = "Введите username",
-                            Background = Palette.SurfaceContainerLowest,
-                            Foreground = Palette.OnSurface,
-                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.RegUsername)) { Mode = BindingMode.TwoWay }
-                        },
-                        new TextBox()
-                        {
-                            Width = 300,
-                            Watermark = "Введите пароль",
-                            Background = Palette.SurfaceContainerLowest,
-                            Foreground = Palette.OnSurface,
-                            PasswordChar='*',
-                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.RegPassword)) { Mode = BindingMode.TwoWay }
-                        },
+                        regNameBox,
+                        regUsernameBox,
+                        regPasswordBox,
                         new Button()
                         {
                             Width = 150,
@@ -933,6 +1159,7 @@ public partial class MainWindow : Window
                             Background = Palette.OnSurface,
                             Foreground = Palette.Background,
                             [!Button.CommandProperty] = new Binding(nameof(MainWindowViewModel.OnRegisterClick)),
+                            [!Button.IsEnabledProperty] = new Binding(nameof(MainWindowViewModel.IsAuthBusy)) { Converter = isNotBusy },
                             Content = "Зарегистрироваться",
                             HorizontalAlignment = HorizontalAlignment.Center,
                             HorizontalContentAlignment = HorizontalAlignment.Center,
@@ -950,7 +1177,7 @@ public partial class MainWindow : Window
                         new TextBlock()
                         {
                             [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.StatusMessage)),
-                            Foreground = Palette.Error,
+                            Foreground = Palette.OnSurfaceVariant,
                             HorizontalAlignment = HorizontalAlignment.Center,
                             FontSize = 14
                         }
@@ -977,16 +1204,7 @@ public partial class MainWindow : Window
                                     Margin = Avalonia.Thickness.Parse("10"),
                                     Children =
                                     {
-                                        new TextBox()
-                                        {
-                                            [Grid.ColumnProperty] = 0,
-                                            Watermark = "Поиск...",
-                                            Background = Palette.SurfaceContainerHigh,
-                                            BorderThickness = new Avalonia.Thickness(0),
-                                            CornerRadius = new Avalonia.CornerRadius(9),
-                                            Foreground = Palette.OnSurface,
-                                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.SearchingText)) { Mode = BindingMode.TwoWay }
-                                        },
+                                        searchBox,
                                         new Button()
                                         {
                                             [Grid.ColumnProperty] = 1,
@@ -1058,7 +1276,16 @@ public partial class MainWindow : Window
                                                         Height = 40,
                                                         CornerRadius = new Avalonia.CornerRadius(20),
                                                         Background = Palette.SurfaceContainerHighest,
-                                                        VerticalAlignment = VerticalAlignment.Center
+                                                        VerticalAlignment = VerticalAlignment.Center,
+                                                        Child = new TextBlock()
+                                                        {
+                                                            [!TextBlock.TextProperty] = new Binding("Username") { Converter = initialConverter },
+                                                            FontSize = 15,
+                                                            FontWeight = FontWeight.SemiBold,
+                                                            Foreground = Palette.OnSurfaceVariant,
+                                                            HorizontalAlignment = HorizontalAlignment.Center,
+                                                            VerticalAlignment = VerticalAlignment.Center
+                                                        }
                                                     },
                                                     new TextBlock()
                                                     {
@@ -1071,6 +1298,20 @@ public partial class MainWindow : Window
                                             }
                                         };
                                     })
+                                },
+                                new TextBlock()
+                                {
+                                    [Grid.RowProperty] = 1,
+                                    [!TextBlock.TextProperty] = new Binding(nameof(MainWindowViewModel.SearchResultMessage)),
+                                    [!TextBlock.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.HasSearchResultMessage)),
+                                    Foreground = Palette.OnSurfaceVariant,
+                                    FontSize = 12,
+                                    Margin = new Avalonia.Thickness(12, 10, 12, 0),
+                                    VerticalAlignment = VerticalAlignment.Top,
+                                    HorizontalAlignment = HorizontalAlignment.Center,
+                                    TextAlignment = TextAlignment.Center,
+                                    TextWrapping = TextWrapping.Wrap,
+                                    IsHitTestVisible = false
                                 },
                                 new Border()
                                 {
@@ -1215,57 +1456,6 @@ public partial class MainWindow : Window
                                                     Fill = Palette.OnSurfaceVariant
                                                 },
                                                 [!Button.CommandProperty] = new Binding(nameof(MainWindowViewModel.ToggleServerConfigMenu))
-
-                                            },
-                                            new Border
-                                            {
-                                                Width = 220,
-                                                Background = Palette.SurfaceContainer,
-                                                BorderBrush = Palette.OutlineVariant,
-                                                BorderThickness = new Avalonia.Thickness(1),
-                                                CornerRadius = new Avalonia.CornerRadius(10),
-                                                Padding = new Avalonia.Thickness(12),
-                                                HorizontalAlignment = HorizontalAlignment.Right,
-                                                VerticalAlignment = VerticalAlignment.Center,
-                                                Margin = Avalonia.Thickness.Parse("0,0,8,0"),
-                                                [!Border.IsVisibleProperty] = new Binding(nameof(MainWindowViewModel.IsServerConfigMenuVisible)),
-                                                Child = new StackPanel
-                                                {
-                                                    Spacing = 8,
-                                                    Children =
-                                                    {
-                                                        new TextBox
-                                                        {
-                                                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.ServerIp)),
-                                                            PlaceholderText = "Айпи сервера",
-                                                            Background = Palette.SurfaceContainerLowest,
-                                                            Foreground = Palette.OnSurface,
-                                                        },
-                                                        new TextBox
-                                                        {
-                                                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.ServerPort)),
-                                                            PlaceholderText = "Порт сервера",
-                                                            Background = Palette.SurfaceContainerLowest,
-                                                            Foreground = Palette.OnSurface,
-                                                        },
-                                                        new CheckBox
-                                                        {
-                                                            Content = "Только через TURN",
-                                                            FontSize = 11,
-                                                            Foreground = Palette.OnSurfaceVariant,
-                                                            [!CheckBox.IsCheckedProperty] = new Binding(nameof(MainWindowViewModel.ForceTurnRelay)) { Mode = BindingMode.TwoWay }
-                                                        },
-                                                        new Button
-                                                        {
-                                                            Content = "Сохранить",
-                                                            Height = 30,
-                                                            Background = Palette.OnSurface,
-                                                            Foreground = Palette.Background,
-                                                            HorizontalContentAlignment = HorizontalAlignment.Center,
-                                                            [!Button.CommandProperty] = new Binding(nameof(MainWindowViewModel.ApplyServerConfig))
-                                                        }
-                                                    }
-                                                }
                                             }
                                         }
                                     }
@@ -1287,13 +1477,15 @@ public partial class MainWindow : Window
                                     Background = Palette.SurfaceContainer,
                                     Child = new Grid()
                                     {
-                                        ColumnDefinitions = new ColumnDefinitions("*, Auto"),
+                                        ColumnDefinitions = new ColumnDefinitions("Auto, *, Auto"),
                                         Children =
                                         {
+                                            backButton,
                                             new StackPanel()
                                             {
+                                                [Grid.ColumnProperty] = 1,
                                                 VerticalAlignment = VerticalAlignment.Center,
-                                                Margin = Avalonia.Thickness.Parse("10,0"),
+                                                Margin = Avalonia.Thickness.Parse("8,0"),
                                                 Children =
                                                 {
                                                     new StackPanel()
@@ -1348,18 +1540,7 @@ public partial class MainWindow : Window
                                     Background = Palette.SurfaceContainer,
                                     Children =
                                     {
-                                        new TextBox()
-                                        {
-                                            AcceptsReturn = true,
-                                            [Grid.ColumnProperty] = 1,
-                                            Watermark = "Написать сообщение...",
-                                            Background = Palette.SurfaceContainerHigh,
-                                            BorderThickness = new Avalonia.Thickness(0),
-                                            Foreground = Palette.OnSurface,
-                                            VerticalAlignment = VerticalAlignment.Center,
-                                            Margin = Avalonia.Thickness.Parse("10"),
-                                            [!TextBox.TextProperty] = new Binding(nameof(MainWindowViewModel.NewMessageText)) { Mode = BindingMode.TwoWay }
-                                        },
+                                        messageBox,
                                         new Button()
                                         {
                                             [Grid.ColumnProperty] = 2,
@@ -1379,8 +1560,7 @@ public partial class MainWindow : Window
                                                 Stretch = Stretch.Uniform,
                                                 Fill = Palette.OnSurface
                                             },
-                                            [!Button.CommandProperty] = new Binding(nameof(MainWindowViewModel.OnSendClicked)),
-                                            HotKey = new KeyGesture(Key.Enter),
+                                            [!Button.CommandProperty] = new Binding(nameof(MainWindowViewModel.OnSendClicked))
                                         },
                                         new Button()
                                         {
@@ -1388,10 +1568,7 @@ public partial class MainWindow : Window
                                             Margin = Avalonia.Thickness.Parse("6,0,0,0"),
                                             Background = Palette.SurfaceContainerHigh,
                                             Foreground = Palette.OnSurface,
-                                            [!Button.IsEnabledProperty] = new Binding(nameof(MainWindowViewModel.IsUploading))
-                                            {
-                                                Converter = new FuncValueConverter<bool, bool>(isUp => !isUp)
-                                            },
+                                            [!Button.IsEnabledProperty] = new Binding(nameof(MainWindowViewModel.IsUploading)) { Converter = isNotUploading },
                                             Content = new Path
                                             {
                                                 Data = Icons.Attach,
@@ -1412,180 +1589,11 @@ public partial class MainWindow : Window
                 },
                 BuildPlusButton(),
                 BuildGroupCreationMenu(),
+                BuildServerConfigMenu(),
                 BuildCallOverlay(),
                 BuildCallToast()
             }
         };
     }
 
-    public class MessageConvertor : IValueConverter
-    {
-        private readonly MainWindowViewModel _vm;
-
-        public MessageConvertor(MainWindowViewModel vm)
-        {
-            _vm = vm;
-        }
-
-        public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-        {
-            if (value is Guid senderid)
-            {
-                if (senderid == _vm.MyId)
-                {
-                    return HorizontalAlignment.Right;
-                }
-                else
-                {
-                    return HorizontalAlignment.Left;
-                }
-            }
-
-            return BindingNotification.UnsetValue;
-        }
-
-        public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
-        {
-            throw new NotImplementedException();
-        }
-    }
-
-    public class BubbleColorConverter : IValueConverter
-    {
-        private readonly MainWindowViewModel _vm;
-
-        public BubbleColorConverter(MainWindowViewModel vm)
-        {
-            _vm = vm;
-        }
-
-        public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-        {
-            if (value is Guid senderId)
-            {
-                if (senderId == _vm.MyId)
-                {
-                    return Palette.Primary;
-                }
-                return Palette.SurfaceContainer;
-            }
-            return Palette.SurfaceContainer;
-        }
-
-        public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
-        {
-            throw new NotImplementedException();
-        }
-    }
-
-    public class TimeConverter : IValueConverter
-    {
-        public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-        {
-            if (value is DateTime time)
-            {
-                return shTools.FormatTime(time);
-            }
-            return value;
-        }
-
-        public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture)
-            => throw new NotImplementedException();
-    }
-
-    public class BubbleRadiusConvertor : IValueConverter
-    {
-        private readonly MainWindowViewModel _vm;
-
-        public BubbleRadiusConvertor(MainWindowViewModel vm)
-        {
-            _vm = vm;
-        }
-
-        public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-        {
-            if (value is Guid id && id == _vm.MyId)
-            {
-                return new Avalonia.CornerRadius(10, 10, 3, 10);
-            }
-            return new Avalonia.CornerRadius(10, 10, 10, 3);
-        }
-
-        public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => throw new NotImplementedException();
-    }
-
-    public class AuthorVisibilityConverter : IValueConverter
-    {
-        private readonly MainWindowViewModel _vm;
-
-        public AuthorVisibilityConverter(MainWindowViewModel vm)
-        {
-            _vm = vm;
-        }
-
-        public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-        {
-            return _vm.SelectedGroup != null && value is Guid id && id != _vm.MyId;
-        }
-
-        public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => throw new NotImplementedException();
-    }
-
-    public class LastMessageTimeConverter : IMultiValueConverter
-    {
-        private readonly MainWindowViewModel _vm;
-
-        public LastMessageTimeConverter(MainWindowViewModel vm)
-        {
-            _vm = vm;
-        }
-
-        public object? Convert(IList<object?> values, Type targetType, object? parameter, CultureInfo culture)
-        {
-            if (values.Count > 0 && values[0] is Guid id && _vm.GetLastMessageInfo(id) is { } info)
-            {
-                return info.Time.Date == DateTime.Now.Date ? shTools.FormatTime(info.Time) : info.Time.ToString("dd.MM");
-            }
-            return "";
-        }
-
-        public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => throw new NotImplementedException();
-    }
-
-    public class LastMessageTickConverter : IMultiValueConverter
-    {
-        private readonly MainWindowViewModel _vm;
-
-        public LastMessageTickConverter(MainWindowViewModel vm)
-        {
-            _vm = vm;
-        }
-
-        public object? Convert(IList<object?> values, Type targetType, object? parameter, CultureInfo culture)
-        {
-            if (values.Count > 0 && values[0] is Guid id && _vm.GetLastMessageInfo(id) is { } info && info.IsOwn)
-            {
-                return info.Status == MessageStatus.Delivered || info.Status == MessageStatus.Read ? Icons.DoneAll : Icons.Check;
-            }
-            return null;
-        }
-
-        public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => throw new NotImplementedException();
-    }
-
-    public class StatusIconConverter : IValueConverter
-    {
-        public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
-        {
-            if (value is MessageStatus status)
-            {
-                if (status == MessageStatus.Sent) return Icons.Check;
-                if (status == MessageStatus.Delivered) return Icons.DoneAll;
-                if (status == MessageStatus.Read) return Icons.DoneAll;
-            }
-            return null;
-        }
-
-        public object? ConvertBack(object? value, Type targetType, object? parameter, CultureInfo culture) => throw new NotImplementedException();
-    }
 }
