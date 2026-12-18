@@ -1,19 +1,20 @@
 ﻿using System;
 using System.Threading.Tasks;
+using System.Threading;
 using LocalMimu.Models;
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using Avalonia.Threading;
 using System.Collections.Generic;
 using System.Linq;
 using Avalonia.Media;
 using MimuGui.Design;
 using System.Globalization;
-using Avalonia.Platform.Storage;
 using System.IO;
 using System.Net.Http;
 using System.Security.Cryptography;
-using Avalonia;
-using Avalonia.Controls.ApplicationLifetimes;
+using System.Text;
+using System.Text.Json;
 
 namespace MimuGui.ViewModels;
 
@@ -21,6 +22,8 @@ public partial class MainWindowViewModel : ViewModelBase
 {
     private readonly SessionManager _sessionManager = new SessionManager();
     private readonly LocalMessagesRepository _localMessages = new();
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(5) };
+    private readonly object _stateLock = new();
     private CryptoEngine? _crypto;
     public IStorageService? StorageService { get; set; }
     public CryptoVaultForKeys _vault { get; set; } = new();
@@ -40,14 +43,39 @@ public partial class MainWindowViewModel : ViewModelBase
         _net.OnGroupKeyReceived += HandleIncomingGroupKey;
         _net.OnGroupMessageReceived += HandleGroupMessage;
 
-        ChatMessages.CollectionChanged += (s, e) => RebuildChatItems();
-        Groups.CollectionChanged += (s, e) => RebuildSidebarItems();
-        ActiveChats.CollectionChanged += (s, e) => RebuildSidebarItems();
-        RebuildSidebarItems();
+        ChatMessages.CollectionChanged += OnChatMessagesChanged;
+        Groups.CollectionChanged += (_, _) => ScheduleSidebarSync();
+        ActiveChats.CollectionChanged += (_, _) => ScheduleSidebarSync();
+        SyncSidebarItems();
 
-        _ = InitilizeAppAsync();
+        _ = InitializeAppAsync();
     }
-    private async Task InitilizeAppAsync()
+
+    private static void OnUi(Action action)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            action();
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(action);
+        }
+    }
+
+    private void SetStatus(string message)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            StatusMessage = message;
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(() => StatusMessage = message);
+        }
+    }
+
+    private async Task InitializeAppAsync()
     {
         try
         {
@@ -55,8 +83,10 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Ошибка БД: {ex.Message}";
+            SetStatus($"Ошибка БД: {ex.Message}");
             IsLoginVisible = true;
+            IsRegisterVisible = false;
+            IsMainVisible = false;
             return;
         }
 
@@ -64,283 +94,298 @@ public partial class MainWindowViewModel : ViewModelBase
 
         if (savedSession != null)
         {
-            await AutoLoginAsync(savedSession);
-        }
-        else
-        {
             try
             {
-                StatusMessage = "Подключение к серверу..";
-                await _net.ConnectAsync(_config.ServerIp, _config.ServerPort);
-                StatusMessage = "Готов ко входу";
-                IsLoginVisible = true;
-                IsRegisterVisible = false;
+                await AutoLoginAsync(savedSession);
             }
             catch (Exception ex)
             {
-                StatusMessage = $"Ошибка подключения к серверу: {ex.Message}";
-                IsLoginVisible = true;
-                IsRegisterVisible = false;
-                throw;
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    StatusMessage = $"Не удалось войти автоматически: {ex.Message}";
+                    IsLoginVisible = true;
+                    IsRegisterVisible = false;
+                    IsMainVisible = false;
+                    Username = savedSession.Username;
+                });
             }
+            return;
+        }
+
+        try
+        {
+            SetStatus("Подключение к серверу..");
+            await _net.ConnectAsync(_config.ServerIp, _config.ServerPort);
+            SetStatus("Готов ко входу");
+            IsLoginVisible = true;
+            IsRegisterVisible = false;
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Ошибка подключения к серверу: {ex.Message}");
+            IsLoginVisible = true;
+            IsRegisterVisible = false;
         }
     }
 
 
     public async Task DownloadFileAsync(Message msg, Action<double>? onProgress = null, Action<string?>? onDone = null)
     {
-        Console.WriteLine("[DEBUG-1] Вход в метод DownloadFileAsync");
+        bool finished = false;
+        void Finish(string? path)
+        {
+            if (finished) return;
+            finished = true;
+            onDone?.Invoke(path);
+        }
+
         try
         {
-            Dispatcher.UIThread.Post(() => StatusMessage = "Запрашиваю ссылку");
-            Console.WriteLine("[DEBUG-2] Отправка RequestDownloadUrl");
+            SetStatus("Запрашиваю ссылку");
             var askForUrl = new NetworkPacket(PacketType.RequestDownloadUrl, msg.FileKey);
+            string rawUrl = await _net.SendAndWaitAsync(askForUrl).ConfigureAwait(false);
+            string url = NormalizeUrl(rawUrl);
 
-            string url = await _net.SendAndWaitAsync(askForUrl);
-            Console.WriteLine("[DEBUG-3] Получен ответ от сервера");
-
-            if (url.StartsWith("\"") && url.EndsWith("\""))
+            if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
             {
-                url = url.Substring(1, url.Length - 2);
+                SetStatus("Сервер прислал некорректную ссылку");
+                Finish(null);
+                return;
             }
-            url = url.Replace("\\u0026", "&");
 
-            Console.WriteLine($"Итоговый url: {url}");
-
-            if (url.StartsWith("http"))
+            SetStatus("Скачиваю файл...");
+            using var response = await Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
             {
-                Dispatcher.UIThread.Post(() => StatusMessage = "Качаю файл из MinIO...");
-                using var http = new HttpClient();
-                Console.WriteLine("[DEBUG-4] Вызываю http.GetAsync...");
-                var answer = await http.GetAsync(url);
+                SetStatus($"Ошибка скачивания: {(int)response.StatusCode}");
+                Finish(null);
+                return;
+            }
 
-                if (!answer.IsSuccessStatusCode)
+            long total = response.Content.Headers.ContentLength ?? -1;
+            using var stream = await response.Content.ReadAsStreamAsync().ConfigureAwait(false);
+            using var memory = total > 0 && total < int.MaxValue ? new MemoryStream((int)total) : new MemoryStream();
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await stream.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+            {
+                await memory.WriteAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
+                if (total > 0)
                 {
-                    var error = await answer.Content.ReadAsStringAsync();
-                    Dispatcher.UIThread.Post(() => StatusMessage = $"Ошибка скачивания: {answer.StatusCode}");
-                    Console.WriteLine($"[MinIO]: {error}");
-                    onDone?.Invoke(null);
-                    return;
-                }
-                Console.WriteLine("[DEBUG-6] Читаю байты...");
-                long total = answer.Content.Headers.ContentLength ?? -1;
-                var buffer = new byte[81920];
-                using var stream = await answer.Content.ReadAsStreamAsync();
-                using var memory = new MemoryStream();
-                int read;
-                while ((read = await stream.ReadAsync(buffer)) > 0)
-                {
-                    await memory.WriteAsync(buffer.AsMemory(0, read));
-                    if (total > 0)
-                    {
-                        onProgress?.Invoke((double)memory.Length / total);
-                    }
-                }
-                var encryptedBytes = memory.ToArray();
-                Dispatcher.UIThread.Post(() => StatusMessage = "Расшифровываю");
-                Console.WriteLine($"[DEBUG-7] Скачано {encryptedBytes.Length} байт. Десериализация...");
-
-                var jsonPayload = System.Text.Encoding.UTF8.GetString(encryptedBytes);
-                var encryptedPayload = Deser.DeserJson<EncryptedPayload>(jsonPayload);
-
-                Console.WriteLine("[DEBUG-8] Десериализация успешна. Поиск собеседника по ID...");
-                Guid targetId = (msg.SenderID == _myId) ? msg.ReceiverID : msg.SenderID;
-                var chatUser = ActiveChats.FirstOrDefault(u => u.Id == targetId);
-
-                if (chatUser != null && string.IsNullOrEmpty(chatUser?.PublicKey))
-                {
-                    Console.WriteLine("[DEBUG-8.5] Ключа нет! Запрашиваю у сервера...");
-                    await FetchPublicKeyAsync(chatUser);
-                }
-                if (encryptedPayload != null && _crypto != null && chatUser != null && !string.IsNullOrEmpty(chatUser.PublicKey))
-                {
-                    Console.WriteLine("[DEBUG-9] Ключи есть. Расшифровка...");
-                    byte[] sharedSecret = _crypto.GetSharedSecret(chatUser.PublicKey);
-                    byte[] decryptedBytes = _crypto.DecryptBytesToBytes(encryptedPayload, sharedSecret);
-
-                    Console.WriteLine("[DEBUG-10] Расшифровано. Пишу на диск...");
-                    string downloadsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-                    string finalPath = Path.Combine(downloadsPath, msg.DisplayText);
-
-                    await File.WriteAllBytesAsync(finalPath, decryptedBytes);
-                    Console.WriteLine($"[DEBUG-11] ГОТОВО! Файл сохранен: {finalPath}");
-                    Dispatcher.UIThread.Post(() => StatusMessage = $"Успех! Файл в Загрузках");
-                    onDone?.Invoke(finalPath);
-                }
-                else
-                {
-                    Console.WriteLine($"[DEBUG-ERROR] payload={encryptedPayload != null}, _crypto={_crypto != null}, chatUser={chatUser != null}");
-                    Dispatcher.UIThread.Post(() => StatusMessage = "Сбой расшифровки!");
+                    onProgress?.Invoke(Math.Clamp((double)memory.Length / total, 0, 1));
                 }
             }
-            else
+
+            SetStatus("Расшифровываю");
+            var encryptedPayload = Deser.DeserJson<EncryptedPayload>(Encoding.UTF8.GetString(memory.ToArray()));
+            Guid targetId = msg.SenderID == _myId ? msg.ReceiverID : msg.SenderID;
+            User? chatUser = await Dispatcher.UIThread.InvokeAsync(() => ActiveChats.FirstOrDefault(u => u.Id == targetId));
+
+            if (chatUser != null && string.IsNullOrEmpty(chatUser.PublicKey))
             {
-                Dispatcher.UIThread.Post(() => StatusMessage = "Сервер прислал кривую ссылку!");
-                onDone?.Invoke(null);
+                await FetchPublicKeyAsync(chatUser).ConfigureAwait(false);
             }
+
+            var crypto = _crypto;
+            if (encryptedPayload == null || crypto == null || chatUser == null || string.IsNullOrEmpty(chatUser.PublicKey))
+            {
+                SetStatus("Не удалось расшифровать файл");
+                Finish(null);
+                return;
+            }
+
+            byte[] decryptedBytes;
+            byte[] sharedSecret = crypto.GetSharedSecret(chatUser.PublicKey);
+            try
+            {
+                decryptedBytes = crypto.DecryptBytesToBytes(encryptedPayload, sharedSecret);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(sharedSecret);
+            }
+
+            string downloadsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            Directory.CreateDirectory(downloadsPath);
+            string fileName = Path.GetFileName(msg.DisplayText);
+            if (string.IsNullOrWhiteSpace(fileName))
+            {
+                fileName = "file.bin";
+            }
+            string finalPath = GetUniqueFilePath(downloadsPath, fileName);
+
+            await File.WriteAllBytesAsync(finalPath, decryptedBytes).ConfigureAwait(false);
+            SetStatus("Файл сохранён в Загрузках");
+            Finish(finalPath);
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"[DOWNLOAD CRASH]: {ex}");
-            Dispatcher.UIThread.Post(() => StatusMessage = $"Критический сбой: {ex.Message}");
-            onDone?.Invoke(null);
+            SetStatus($"Ошибка скачивания: {ex.Message}");
+            Finish(null);
         }
+    }
+
+    private static string NormalizeUrl(string? raw)
+    {
+        string url = (raw ?? string.Empty).Trim();
+        if (url.Length >= 2 && url[0] == '"' && url[^1] == '"')
+        {
+            try
+            {
+                url = JsonSerializer.Deserialize<string>(url) ?? url[1..^1];
+            }
+            catch (JsonException)
+            {
+                url = url[1..^1];
+            }
+        }
+        return url.Replace("\\u0026", "&", StringComparison.Ordinal).Trim();
+    }
+
+    private static string GetUniqueFilePath(string directory, string fileName)
+    {
+        string baseName = Path.GetFileNameWithoutExtension(fileName);
+        string extension = Path.GetExtension(fileName);
+        string candidate = Path.Combine(directory, fileName);
+        int suffix = 1;
+        while (File.Exists(candidate))
+        {
+            candidate = Path.Combine(directory, $"{baseName} ({suffix}){extension}");
+            suffix++;
+        }
+        return candidate;
     }
 
     public async Task OnAttachClick()
     {
         if (SelectedGroup != null)
         {
-            StatusMessage = "Файлы в группах пока не поддерживаются";
+            SetStatus("Файлы в группах пока не поддерживаются");
             return;
         }
         if (IsUploading)
         {
             return;
         }
+        if (SelectedUser == null)
+        {
+            SetStatus("Собеседник не выбран!");
+            return;
+        }
+
+        var peer = SelectedUser;
+        var crypto = _crypto;
+        if (crypto == null)
+        {
+            SetStatus("Сбой крипто-движка");
+            return;
+        }
+        if (StorageService == null)
+        {
+            SetStatus("Ошибка: хранилище недоступно.");
+            return;
+        }
+
         IsUploading = true;
         try
         {
-            StatusMessage = "Открытие файлов...";
-
-            if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+            SetStatus("Выбор файла...");
+            string? filePath = await StorageService.PickFileAsync();
+            if (string.IsNullOrWhiteSpace(filePath))
             {
-                var mainWindow = desktop.MainWindow;
-                if (mainWindow == null)
+                SetStatus("Файл не выбран.");
+                return;
+            }
+            if (!File.Exists(filePath))
+            {
+                SetStatus("Файл не найден.");
+                return;
+            }
+
+            var fileInfo = new FileInfo(filePath);
+            if (fileInfo.Length > 5242880)
+            {
+                SetStatus("Файл слишком большой! Максимум 5 МБ.");
+                return;
+            }
+
+            if (string.IsNullOrEmpty(peer.PublicKey))
+            {
+                await FetchPublicKeyAsync(peer);
+            }
+            if (string.IsNullOrWhiteSpace(peer.PublicKey))
+            {
+                SetStatus("У собеседника нет ключа!");
+                return;
+            }
+
+            byte[] sharedSecret = crypto.GetSharedSecret(peer.PublicKey);
+            try
+            {
+                string remoteName = Guid.NewGuid().ToString() + ".enc";
+                SetStatus("Запрос ссылки у сервера...");
+                var response = await _net.SendAndWaitAsync(new NetworkPacket(PacketType.RequestUploadUrl, remoteName));
+                string url = NormalizeUrl(response);
+                if (string.IsNullOrWhiteSpace(url) || !url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
                 {
-                    StatusMessage = "Ошибка: Окно не найдено.";
+                    SetStatus("Сервер не дал ссылку на загрузку");
                     return;
                 }
-                var storage = mainWindow.StorageProvider;
-                var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
+
+                SetStatus("Шифрую и загружаю файл...");
+                string originalText = string.Join("|", remoteName, Path.GetFileName(filePath));
+                EncryptedPayload encryptedPayload = crypto.EncryptBytes(File.ReadAllBytes(filePath), sharedSecret);
+                byte[] contentBytes = Encoding.UTF8.GetBytes(Deser.SerJson(encryptedPayload));
+
+                using var request = new HttpRequestMessage(HttpMethod.Put, url);
+                request.Content = new ByteArrayContent(contentBytes);
+                request.Content.Headers.ContentType = null;
+                using var responseHttp = await Http.SendAsync(request);
+                if (!responseHttp.IsSuccessStatusCode)
                 {
-                    Title = "Выберите файл для отправки",
-                    AllowMultiple = false
+                    SetStatus($"Ошибка загрузки: {(int)responseHttp.StatusCode}");
+                    return;
+                }
+
+                var msg = new Message(remoteName, _myId, peer.Id, MessageType.File)
+                {
+                    Text = Deser.SerJson(crypto.Encrypt(originalText, sharedSecret))
+                };
+                await _localMessages.SaveMessagesAsync(CreateLocalMessageCopy(msg, originalText));
+                await _net.SendPacket(new NetworkPacket(PacketType.ChatMessage, Deser.SerJson(msg)));
+
+                var displayMsg = new Message(originalText, _myId, peer.Id, MessageType.File)
+                {
+                    Id = msg.Id,
+                    SentAt = msg.SentAt,
+                    Status = MessageStatus.Sent
+                };
+
+                OnUi(() =>
+                {
+                    var chatUser = ActiveChats.FirstOrDefault(u => u.Id == peer.Id) ?? peer;
+                    lock (_stateLock)
+                    {
+                        _lastMessageInfo[chatUser.Id] = new LastMessageInfo { Time = msg.SentAt, Status = MessageStatus.Sent, IsOwn = true };
+                        _lastOwnMsgIds[chatUser.Id] = msg.Id;
+                    }
+                    chatUser.LastMessageText = $"Вы: {displayMsg.DisplayText}";
+                    _ = _localMessages.SaveUserAsync(chatUser);
+                    if (SelectedUser?.Id == peer.Id)
+                    {
+                        ChatMessages.Add(displayMsg);
+                    }
                 });
-                if (files != null && files.Count >= 1)
-                {
-                    var filePath = files[0].TryGetLocalPath();
-                    StatusMessage = $"Выбран файл: {filePath}";
-
-                    if (_crypto == null)
-                    {
-                        StatusMessage = "Сбой крипто-движка";
-                        return;
-                    }
-                    try
-                    {
-                        StatusMessage = "1 условие пройдено";
-                        if (SelectedUser == null)
-                        {
-                            StatusMessage = "Собеседник не выбран!";
-                            return;
-                        }
-                        await FetchPublicKeyAsync(SelectedUser);
-                        if (string.IsNullOrWhiteSpace(SelectedUser.PublicKey))
-                        {
-                            StatusMessage = "У собеседника нет ключа!";
-                            return;
-                        }
-                        StatusMessage = "2 условие пройдено";
-
-                        if (_crypto != null)
-                        {
-                            var sharedSecret = _crypto.GetSharedSecret(SelectedUser.PublicKey);
-
-                            FileInfo fi = new FileInfo(filePath);
-                            if (fi.Length > 5242880)
-                            {
-                                StatusMessage = "Твой файл слишком большой!";
-                                return;
-                            }
-                            var filename = Guid.NewGuid().ToString() + ".enc";
-                            var networkPacket = new NetworkPacket(PacketType.RequestUploadUrl, filename);
-                            StatusMessage = "Попытка связаться с сервером";
-                            StatusMessage = "Запрос ссылки у сервера...";
-
-                            StatusMessage = $"Отправил пакет. Жду ответ...";
-                            var response = await _net.SendAndWaitAsync(networkPacket);
-                            StatusMessage = $"Получен ответ: {response?.Length ?? 0} символов";
-
-                            if (string.IsNullOrEmpty(response))
-                            {
-                                StatusMessage = "Сервер промолчал!";
-                                return;
-                            }
-
-                            if (response == null || !response.StartsWith("http") || string.IsNullOrEmpty(response))
-                            {
-                                StatusMessage = "Сервер не дал ссылку на загрузку";
-                                return;
-                            }
-
-                            string url = response;
-                            StatusMessage = "Ссылка получена! Шифрую файл...";
-
-                            byte[] bytesOfFile = File.ReadAllBytes(filePath);
-                            var encryptedPayload = _crypto.EncryptBytes(bytesOfFile, sharedSecret);
-                            var seringIntoJson = Deser.SerJson(encryptedPayload);
-
-                            byte[] contentBytes = System.Text.Encoding.UTF8.GetBytes(seringIntoJson);
-                            using ByteArrayContent content = new ByteArrayContent(contentBytes);
-
-                            StatusMessage = "Загрузка файла в MinIO...";
-                            using var http = new HttpClient();
-                            http.DefaultRequestHeaders.ExpectContinue = false;
-
-                            var request = new HttpRequestMessage(HttpMethod.Put, url);
-                            request.Content = new ByteArrayContent(contentBytes);
-                            request.Content.Headers.ContentType = null;
-
-                            var responseHttp = await http.SendAsync(request);
-
-                            if (responseHttp.IsSuccessStatusCode)
-                            {
-                                var originalFileName = Path.GetFileName(filePath);
-                                StatusMessage = "Файл успешно отправлен!";
-                                var fileMeta = string.Join("|", filename, originalFileName);
-                                var msg = new Message(filename, _myId, SelectedUser.Id, MessageType.File);
-                                var originalText = fileMeta;
-
-                                if (_crypto != null)
-                                {
-                                    msg.Text = Deser.SerJson(_crypto.Encrypt(originalText, sharedSecret));
-                                }
-                                await _localMessages.SaveMessagesAsync(CreateLocalMessageCopy(msg, originalText));
-                                var serMsg = Deser.SerJson(msg);
-                                var packet = new NetworkPacket(PacketType.ChatMessage, serMsg);
-                                var displayMsg = new Message(originalText, _myId, SelectedUser.Id, MessageType.File);
-                                await _net.SendPacket(packet);
-                                Dispatcher.UIThread.Post(() =>
-                                {
-                                    ChatMessages.Add(displayMsg);
-                                    NewMessageText = "";
-                                });
-
-                            }
-                            else
-                            {
-                                StatusMessage = $"Ошибка HTTP: {responseHttp.StatusCode}";
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        StatusMessage = $"{ex.Message}";
-                    }
-
-
-                }
-                else
-                {
-                    StatusMessage = "Файл не выбран.";
-                }
+                SetStatus("Файл отправлен");
             }
-            else
+            finally
             {
-                StatusMessage = "Ошибка: Неверный тип приложения.";
+                CryptographicOperations.ZeroMemory(sharedSecret);
             }
-
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Ошибка отправки файла: {ex.Message}");
         }
         finally
         {
@@ -352,82 +397,132 @@ public partial class MainWindowViewModel : ViewModelBase
 
     private async void HandleStatusChanged(Guid msgId, MessageStatus newStatus)
     {
-
-        await _localMessages.UpdateMessageStatusAsync(msgId.ToString(), newStatus);
-        var chatId = _lastOwnMsgIds.FirstOrDefault(k => k.Value == msgId).Key;
-        if (chatId != Guid.Empty && _lastMessageInfo.TryGetValue(chatId, out var lastInfo))
+        try
         {
-            lastInfo.Status = newStatus;
-            Dispatcher.UIThread.Post(() =>
+            await _localMessages.UpdateMessageStatusAsync(msgId.ToString(), newStatus);
+            Guid chatId = Guid.Empty;
+            lock (_stateLock)
             {
-                var previewUser = ActiveChats.FirstOrDefault(u => u.Id == chatId);
-                if (previewUser != null)
+                foreach (var pair in _lastOwnMsgIds)
                 {
-                    previewUser.LastMessageText = previewUser.LastMessageText;
+                    if (pair.Value == msgId)
+                    {
+                        chatId = pair.Key;
+                        break;
+                    }
+                }
+            }
+
+            OnUi(() =>
+            {
+                if (chatId != Guid.Empty)
+                {
+                    lock (_stateLock)
+                    {
+                        if (_lastMessageInfo.TryGetValue(chatId, out var lastInfo))
+                        {
+                            lastInfo.Status = newStatus;
+                        }
+                    }
+                    var previewUser = ActiveChats.FirstOrDefault(u => u.Id == chatId);
+                    if (previewUser != null)
+                    {
+                        previewUser.LastMessageText = previewUser.LastMessageText;
+                    }
+                }
+                var msg = ChatMessages.FirstOrDefault(m => m.Id == msgId);
+                if (msg != null)
+                {
+                    msg.Status = newStatus;
                 }
             });
         }
-        Dispatcher.UIThread.Post(() =>
+        catch (Exception ex)
         {
-            var msg = ChatMessages.FirstOrDefault(m => m.Id == msgId);
-            if (msg != null)
-            {
-                int index = ChatMessages.IndexOf(msg);
-                msg.Status = newStatus;
-                ChatMessages[index] = msg;
-            }
-            else
-            {
-                StatusMessage = "Сообщение не найдено";
-            }
-        });
+            Console.WriteLine($"[STATUS] Не удалось обновить статус: {ex.Message}");
+        }
     }
 
     private async Task AutoLoginAsync(SessionModel session)
     {
-        _myId = session.Id;
-        MyUsername = session.Username;
-        StatusMessage = $"Оффлайн режим, {session.Username}";
-        IsLoginVisible = false;
+        OnUi(() =>
+        {
+            _myId = session.Id;
+            MyUsername = session.Username;
+            StatusMessage = $"Оффлайн режим, {session.Username}";
+            IsLoginVisible = false;
+            IsRegisterVisible = false;
+            IsMainVisible = true;
+        });
 
         var localUsers = await _localMessages.GetLocalUsersAsync();
-        ActiveChats.Clear();
-        foreach (var u in localUsers)
+        OnUi(() =>
         {
-            ActiveChats.Add(u);
-        }
+            Guid? selectedUserId = _selectedUser?.Id;
+            ActiveChats.Clear();
+            foreach (var u in localUsers)
+            {
+                ActiveChats.Add(u);
+            }
+            if (selectedUserId != null)
+            {
+                var restored = ActiveChats.FirstOrDefault(u => u.Id == selectedUserId.Value);
+                if (restored != null)
+                {
+                    _selectedUser = restored;
+                    OnPropertyChanged(nameof(SelectedUser));
+                    OnPropertyChanged(nameof(SelectedChat));
+                }
+            }
+        });
 
         await _net.ConnectAsync(_config.ServerIp, _config.ServerPort);
 
         var loginPayload = new LoginPayload(session.Username, session.PasswordHash);
         var user = await _net.AuthenticateAsync(loginPayload);
 
-        if (user != null)
+        if (user == null)
         {
-            _myId = user.Id;
-            _net.StartListening();
-            AttachCallService();
+            _sessionManager.DeleteSession();
+            throw new Exception("Не удалось авторизоваться");
+        }
 
-            var privateKey = _sessionManager.LoadPrivateKey();
-            if (privateKey != null)
-            {
-                _crypto = new CryptoEngine();
-                try
-                {
-                    _crypto.LoadMyPrivateKey(privateKey);
-                }
-                finally
-                {
-                    CryptographicOperations.ZeroMemory(privateKey);
-                }
-            }
-            else throw new Exception("Критическая ошибка! Приватный ключ не найден.");
+        _myId = user.Id;
 
-            await EnsurePublicKeyUploadedAsync();
+        var privateKey = _sessionManager.LoadPrivateKey();
+        if (privateKey == null)
+        {
+            throw new Exception("Критическая ошибка! Приватный ключ не найден.");
+        }
 
-            var result = await _net.SendAndWaitAsync(new NetworkPacket(PacketType.GetChats, _myId.ToString()));
-            var chats = Deser.DeserJson<List<User>>(result);
-            if (chats != null)
+        var crypto = new CryptoEngine();
+        try
+        {
+            crypto.LoadMyPrivateKey(privateKey);
+        }
+        catch
+        {
+            crypto.Dispose();
+            throw;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(privateKey);
+        }
+
+        _crypto?.Dispose();
+        _crypto = crypto;
+
+        _net.StartListening();
+        AttachCallService();
+
+        await EnsurePublicKeyUploadedAsync();
+
+        var result = await _net.SendAndWaitAsync(new NetworkPacket(PacketType.GetChats, _myId.ToString()));
+        var chats = Deser.DeserJson<List<User>>(result);
+        if (chats != null)
+        {
+            OnUi(() =>
             {
                 foreach (var c in chats)
                 {
@@ -436,20 +531,22 @@ public partial class MainWindowViewModel : ViewModelBase
                         ActiveChats.Add(c);
                     }
                 }
+            });
+            foreach (var c in chats)
+            {
+                await _localMessages.SaveUserAsync(c);
             }
+        }
 
-            await LoadMyGroups();
+        await LoadMyGroups();
 
+        OnUi(() =>
+        {
             StatusMessage = $"Добро пожаловать обратно, {user.Username}";
             IsLoginVisible = false;
             IsRegisterVisible = false;
             IsMainVisible = true;
-        }
-        else
-        {
-            _sessionManager.DeleteSession();
-            throw new Exception("Не удалось авторизоваться (user == null)");
-        }
+        });
     }
 
 
@@ -460,15 +557,13 @@ public partial class MainWindowViewModel : ViewModelBase
     public CallViewModel Call { get; } = new();
     public string Greeting { get; } = "LocalMimu v0.1";
     private readonly AppConfig _config = ConfigLoader.Load();
-    public Brush MessagesBrush;
 
-    private string _regName;
-    private string _regUsername;
-    private string _regPassword;
+    private string _regName = "";
+    private string _regUsername = "";
+    private string _regPassword = "";
     private string _username = "";
     private string _password = "";
     private string _draftSearch = "";
-    public readonly Guid InstanceId = Guid.NewGuid();
     public ObservableCollection<User> DraftedMembers { get; set; } = new();
     private string _newGroupName = "";
     public string NewGroupName
@@ -490,23 +585,29 @@ public partial class MainWindowViewModel : ViewModelBase
             SetProperty(ref _draftSearch, value);
         }
     }
-    private bool _isReconnecting = false;
     private bool _isMainVisible = false;
     private Guid _myId;
     private User? _selectedUser;
-    public string _StatusMessage = "";
+    private string _statusMessage = "";
     private bool _isLoginVisible = true;
     private bool _isRegisterVisible = false;
-    public bool isSearchVisible = false;
-    private string _search;
-    public bool _isGroupVisible;
+    private bool _isSearchVisible = false;
+    private string _search = "";
+    private bool _isGroupMenuVisible = false;
     private string _serverIp = "";
     private string _serverPort = "";
     private bool _isServerConfigMenuVisible = false;
     private bool _isUploading;
-    private string _newMessageText;
+    private bool _isAuthBusy;
+    private string _newMessageText = "";
+    private string _searchResultMessage = "";
     private IBrush indicator = Palette.Gray;
     private string? indicatorText = "Ожидание...";
+    private int _chatLoadToken;
+    private int _reconnectRunning;
+    private CancellationTokenSource? _reconnectDelayCts;
+    private bool _sidebarSyncPending;
+    private DateTime? _lastChatDay;
 
     public ObservableCollection<User> SearchResult { get; set; } = new();
     public ObservableCollection<User> ActiveChats { get; set; } = new ObservableCollection<User>();
@@ -547,7 +648,15 @@ public partial class MainWindowViewModel : ViewModelBase
             if (_config.ForceTurnRelay == value) return;
             _config.ForceTurnRelay = value;
             OnPropertyChanged();
-            ConfigLoader.Save(_config);
+            try
+            {
+                ConfigLoader.Save(_config);
+            }
+            catch (Exception ex)
+            {
+                StatusMessage = $"Не удалось сохранить настройки: {ex.Message}";
+                return;
+            }
             if (_callService != null)
             {
                 _callService.ForceTurnRelay = value;
@@ -601,18 +710,23 @@ public partial class MainWindowViewModel : ViewModelBase
     }
     public bool IsSearchVisible
     {
-        get => isSearchVisible;
-        set => SetProperty(ref isSearchVisible, value);
+        get => _isSearchVisible;
+        set => SetProperty(ref _isSearchVisible, value);
     }
     public bool IsGroupMenuVisible
     {
-        get => _isGroupVisible;
-        set => SetProperty(ref _isGroupVisible, value);
+        get => _isGroupMenuVisible;
+        set => SetProperty(ref _isGroupMenuVisible, value);
+    }
+    public bool IsAuthBusy
+    {
+        get => _isAuthBusy;
+        private set => SetProperty(ref _isAuthBusy, value);
     }
     public string StatusMessage
     {
-        get => _StatusMessage;
-        set => SetProperty(ref _StatusMessage, value);
+        get => _statusMessage;
+        set => SetProperty(ref _statusMessage, value);
     }
     public bool IsLoginVisible
     {
@@ -626,11 +740,18 @@ public partial class MainWindowViewModel : ViewModelBase
         set => SetProperty(ref _search, value);
     }
 
-    public Brush MessageColor
+    public string SearchResultMessage
     {
-        get => MessagesBrush;
-        set => SetProperty(ref MessagesBrush, value);
+        get => _searchResultMessage;
+        set
+        {
+            if (SetProperty(ref _searchResultMessage, value))
+            {
+                OnPropertyChanged(nameof(HasSearchResultMessage));
+            }
+        }
     }
+    public bool HasSearchResultMessage => !string.IsNullOrEmpty(_searchResultMessage);
 
     public IBrush IndicatorColor
     {
@@ -648,24 +769,40 @@ public partial class MainWindowViewModel : ViewModelBase
         get => _selectedUser;
         set
         {
-            if (SetProperty(ref _selectedUser, value) && value != null)
+            if (value is null) return;
+            var existing = ActiveChats.FirstOrDefault(u => u.Id == value.Id);
+            if (existing != null)
+            {
+                value = existing;
+            }
+            else
+            {
+                ActiveChats.Add(value);
+                _ = _localMessages.SaveUserAsync(value);
+            }
+            if (!SetProperty(ref _selectedUser, value)) return;
+            if (value != null)
             {
                 if (_selectedGroup != null)
                 {
                     _selectedGroup = null;
                     OnPropertyChanged(nameof(SelectedGroup));
                 }
-                value.UnreadCount = 0;
-                _ = _localMessages.SaveUserAsync(value);
+                if (value.UnreadCount != 0)
+                {
+                    value.UnreadCount = 0;
+                    _ = _localMessages.SaveUserAsync(value);
+                }
+                CancelSearch();
+                int token = Interlocked.Increment(ref _chatLoadToken);
                 if (string.IsNullOrEmpty(value.PublicKey))
                 {
-                    _ = PrepareChatAsync(value);
+                    _ = PrepareChatAsync(value, token);
                 }
                 else
                 {
-                    _ = LoadChatHistory(value.Id);
+                    _ = LoadChatHistoryCore(value.Id, token);
                 }
-                CancelSearch();
             }
             OnPropertyChanged(nameof(CurrentChatTitle));
             OnPropertyChanged(nameof(CurrentChatSubtitle));
@@ -682,26 +819,25 @@ public partial class MainWindowViewModel : ViewModelBase
         get => _selectedGroup;
         set
         {
-            if (SetProperty(ref _selectedGroup, value))
+            if (!SetProperty(ref _selectedGroup, value)) return;
+            if (value != null)
             {
-                if (value != null)
+                if (_selectedUser != null)
                 {
-                    if (_selectedUser != null)
-                    {
-                        _selectedUser = null;
-                        OnPropertyChanged(nameof(SelectedUser));
-                    }
-                    ChatMessages.Clear();
-                    StatusMessage = $"Группа: {value.Name}";
-                    _ = LoadGroupHistory(value.Id);
+                    _selectedUser = null;
+                    OnPropertyChanged(nameof(SelectedUser));
                 }
-                OnPropertyChanged(nameof(CurrentChatTitle));
-                OnPropertyChanged(nameof(CurrentChatSubtitle));
-                OnPropertyChanged(nameof(IsChatOpen));
-                OnPropertyChanged(nameof(IsGroupSelected));
-                OnPropertyChanged(nameof(IsDirectChatOpen));
-                OnPropertyChanged(nameof(SelectedChat));
+                OnUi(() => ChatMessages.Clear());
+                int token = Interlocked.Increment(ref _chatLoadToken);
+                SetStatus($"Группа: {value.Name}");
+                _ = LoadGroupHistoryCore(value.Id, token);
             }
+            OnPropertyChanged(nameof(CurrentChatTitle));
+            OnPropertyChanged(nameof(CurrentChatSubtitle));
+            OnPropertyChanged(nameof(IsChatOpen));
+            OnPropertyChanged(nameof(IsGroupSelected));
+            OnPropertyChanged(nameof(IsDirectChatOpen));
+            OnPropertyChanged(nameof(SelectedChat));
         }
     }
 
@@ -722,6 +858,8 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         set
         {
+            if (value is null) return;
+            if (ReferenceEquals(value, _selectedGroup) || ReferenceEquals(value, _selectedUser)) return;
             if (value is GroupChat group)
             {
                 SelectedGroup = group;
@@ -730,27 +868,120 @@ public partial class MainWindowViewModel : ViewModelBase
             if (value is User user)
             {
                 SelectedUser = user;
-                return;
             }
-            SelectedGroup = null;
-            SelectedUser = null;
         }
     }
 
-    private void RebuildSidebarItems()
+    public void CloseChat()
     {
+        Interlocked.Increment(ref _chatLoadToken);
+        if (_selectedUser != null)
+        {
+            _selectedUser = null;
+            OnPropertyChanged(nameof(SelectedUser));
+        }
+        if (_selectedGroup != null)
+        {
+            _selectedGroup = null;
+            OnPropertyChanged(nameof(SelectedGroup));
+        }
+        ChatMessages.Clear();
+        OnPropertyChanged(nameof(CurrentChatTitle));
+        OnPropertyChanged(nameof(CurrentChatSubtitle));
+        OnPropertyChanged(nameof(IsChatOpen));
+        OnPropertyChanged(nameof(IsGroupSelected));
+        OnPropertyChanged(nameof(IsDirectChatOpen));
+        OnPropertyChanged(nameof(SelectedChat));
+    }
+
+    public bool GoBack()
+    {
+        if (Call.IsCallVisible)
+        {
+            return false;
+        }
+        if (IsGroupMenuVisible)
+        {
+            IsGroupMenuVisible = false;
+            return true;
+        }
+        if (IsSearchVisible)
+        {
+            CancelSearch();
+            return true;
+        }
+        if (IsServerConfigMenuVisible)
+        {
+            IsServerConfigMenuVisible = false;
+            return true;
+        }
+        if (IsRegisterVisible)
+        {
+            SwitchToLogin();
+            return true;
+        }
+        if (IsMainVisible && IsChatOpen)
+        {
+            CloseChat();
+            return true;
+        }
+        return false;
+    }
+
+    private void ScheduleSidebarSync()
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            SyncSidebarItems();
+            return;
+        }
+        if (_sidebarSyncPending) return;
+        _sidebarSyncPending = true;
         Dispatcher.UIThread.Post(() =>
         {
-            SidebarItems.Clear();
-            foreach (var group in Groups)
-            {
-                SidebarItems.Add(group);
-            }
-            foreach (var chat in ActiveChats)
-            {
-                SidebarItems.Add(chat);
-            }
+            _sidebarSyncPending = false;
+            SyncSidebarItems();
         });
+    }
+
+    private void SyncSidebarItems()
+    {
+        var desired = new List<object>(Groups.Count + ActiveChats.Count);
+        foreach (var group in Groups) desired.Add(group);
+        foreach (var chat in ActiveChats) desired.Add(chat);
+
+        for (int i = SidebarItems.Count - 1; i >= 0; i--)
+        {
+            if (!desired.Contains(SidebarItems[i]))
+            {
+                SidebarItems.RemoveAt(i);
+            }
+        }
+        for (int i = 0; i < desired.Count; i++)
+        {
+            if (i < SidebarItems.Count && ReferenceEquals(SidebarItems[i], desired[i])) continue;
+            int existingIndex = -1;
+            for (int j = i + 1; j < SidebarItems.Count; j++)
+            {
+                if (ReferenceEquals(SidebarItems[j], desired[i]))
+                {
+                    existingIndex = j;
+                    break;
+                }
+            }
+            if (existingIndex >= 0)
+            {
+                SidebarItems.Move(existingIndex, i);
+            }
+            else
+            {
+                SidebarItems.Insert(i, desired[i]);
+            }
+        }
+        while (SidebarItems.Count > desired.Count)
+        {
+            SidebarItems.RemoveAt(SidebarItems.Count - 1);
+        }
     }
 
     public async Task LoadMyGroups()
@@ -764,14 +995,27 @@ public partial class MainWindowViewModel : ViewModelBase
             {
                 return;
             }
+            OnUi(() =>
+            {
+                foreach (var group in myGroups)
+                {
+                    var placeholder = Groups.FirstOrDefault(g => g.Id == group.Id);
+                    bool wasSelected = ReferenceEquals(_selectedGroup, placeholder);
+                    if (placeholder != null)
+                    {
+                        Groups.Remove(placeholder);
+                    }
+                    Groups.Add(group);
+                    if (wasSelected)
+                    {
+                        _selectedGroup = group;
+                        OnPropertyChanged(nameof(SelectedGroup));
+                        OnPropertyChanged(nameof(SelectedChat));
+                    }
+                }
+            });
             foreach (var group in myGroups)
             {
-                var placeholder = Groups.FirstOrDefault(g => g.Id == group.Id);
-                if (placeholder != null)
-                {
-                    Groups.Remove(placeholder);
-                }
-                Groups.Add(group);
                 foreach (var memberId in group.Members)
                 {
                     RememberGroupMember(group.Id, memberId);
@@ -784,19 +1028,75 @@ public partial class MainWindowViewModel : ViewModelBase
         }
     }
 
+    private void OnChatMessagesChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        if (e.Action == NotifyCollectionChangedAction.Add && e.NewItems != null &&
+            e.NewStartingIndex == ChatMessages.Count - e.NewItems.Count)
+        {
+            foreach (var item in e.NewItems)
+            {
+                if (item is Message msg)
+                {
+                    AppendChatItem(msg);
+                }
+            }
+            return;
+        }
+        if (e.Action == NotifyCollectionChangedAction.Remove && e.OldItems != null)
+        {
+            foreach (var item in e.OldItems)
+            {
+                if (item is Message msg)
+                {
+                    RemoveChatItem(msg);
+                }
+            }
+            return;
+        }
+        if (e.Action == NotifyCollectionChangedAction.Reset)
+        {
+            ChatItems.Clear();
+            _lastChatDay = null;
+            return;
+        }
+        RebuildChatItems();
+    }
+
+    private void AppendChatItem(Message msg)
+    {
+        var day = msg.SentAt.Date;
+        if (_lastChatDay == null || day != _lastChatDay.Value)
+        {
+            ChatItems.Add(new DaySeparator(DayLabel(day)));
+            _lastChatDay = day;
+        }
+        ChatItems.Add(msg);
+    }
+
+    private void RemoveChatItem(Message msg)
+    {
+        int index = ChatItems.IndexOf(msg);
+        if (index < 0)
+        {
+            RebuildChatItems();
+            return;
+        }
+        ChatItems.RemoveAt(index);
+        if (index > 0 && ChatItems[index - 1] is DaySeparator &&
+            (index >= ChatItems.Count || ChatItems[index] is DaySeparator))
+        {
+            ChatItems.RemoveAt(index - 1);
+        }
+        _lastChatDay = ChatItems.Count > 0 && ChatItems[^1] is Message last ? last.SentAt.Date : null;
+    }
+
     private void RebuildChatItems()
     {
         ChatItems.Clear();
-        DateTime? lastDay = null;
+        _lastChatDay = null;
         foreach (var msg in ChatMessages)
         {
-            var day = msg.SentAt.Date;
-            if (lastDay == null || day != lastDay)
-            {
-                ChatItems.Add(new DaySeparator(DayLabel(day)));
-                lastDay = day;
-            }
-            ChatItems.Add(msg);
+            AppendChatItem(msg);
         }
     }
 
@@ -819,96 +1119,154 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public async Task AddUserToDraftAsync()
     {
-        if (shTools.check(DraftSearchText))
+        if (!shTools.check(DraftSearchText))
         {
-            var packet = new NetworkPacket(PacketType.SearchUser, DraftSearchText);
-
-            FlaggingSearch();
-            var result = await _net.SendAndWaitAsync(packet);
-
-            var desering = Deser.DeserJson<User>(result);
-
-            if (desering != null)
-            {
-                if (DraftedMembers.Any(u => u.Id == desering.Id))
-                {
-                    StatusMessage = "Уже в списке";
-                }
-                else
-                {
-                    DraftedMembers.Add(desering);
-                }
-            }
-            else if (desering == null)
-            {
-                StatusMessage = "Такого пользователя не существует";
-            }
-        }
-    }
-    public async Task CreateGroupCommand()
-    {
-        if (string.IsNullOrWhiteSpace(NewGroupName) || DraftedMembers.Count == 0)
-        {
+            SetStatus("Введите username");
             return;
         }
-        List<Guid> memberIds = DraftedMembers.Select(u => u.Id).ToList();
-        await CreateGroupReq(NewGroupName, memberIds);
-        NewGroupName = "";
-        DraftedMembers.Clear();
-        IsGroupMenuVisible = false;
+        try
+        {
+            var packet = new NetworkPacket(PacketType.SearchUser, DraftSearchText.Trim());
+            var result = await _net.SendAndWaitAsync(packet);
+            var user = Deser.DeserJson<User>(result);
+            if (user == null)
+            {
+                SetStatus("Такого пользователя не существует");
+                return;
+            }
+            if (DraftedMembers.Any(u => u.Id == user.Id))
+            {
+                SetStatus("Уже в списке");
+                return;
+            }
+            DraftedMembers.Add(user);
+            DraftSearchText = "";
+            SetStatus($"@{user.Username} добавлен в группу");
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Ошибка поиска: {ex.Message}");
+        }
+    }
+
+    public async Task CreateGroupCommand()
+    {
+        if (!shTools.check(NewGroupName))
+        {
+            SetStatus("Введите название группы");
+            return;
+        }
+        if (DraftedMembers.Count == 0)
+        {
+            SetStatus("Добавьте хотя бы одного участника");
+            return;
+        }
+        try
+        {
+            List<Guid> memberIds = DraftedMembers.Select(u => u.Id).ToList();
+            if (!await CreateGroupReq(NewGroupName.Trim(), memberIds))
+            {
+                return;
+            }
+            NewGroupName = "";
+            DraftedMembers.Clear();
+            IsGroupMenuVisible = false;
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Ошибка создания группы: {ex.Message}");
+        }
     }
 
     private async Task ReconnectLoopAsync()
     {
-        Console.WriteLine("Запуск реконнекта...");
-        if (_isReconnecting)
+        if (Interlocked.CompareExchange(ref _reconnectRunning, 1, 0) != 0)
         {
-            Console.WriteLine("Уже реконнектимся");
             return;
         }
-        Console.WriteLine("Цикл 1 пройден");
-
-        _isReconnecting = true;
-        int delay = 1000;
-        Console.WriteLine("Bool пройден");
-
-        while (_isReconnecting)
+        try
         {
-            Console.WriteLine("Вошли в цикл");
-            Dispatcher.UIThread.Post(() => IndicatorColor = Palette.Yellow);
-            Console.WriteLine("перекрасили");
-
-            try
+            int delay = 1000;
+            while (true)
             {
-                var session = _sessionManager.LoadSession();
-                Console.WriteLine($"Выгружена сессия: {session.Username}");
-                if (session == null) break;
-                Console.WriteLine($"Сессия != null");
-                await AutoLoginAsync(session);
-                Console.WriteLine($"Запускаем автоконнект");
-                _isReconnecting = false;
-                Console.WriteLine($"Успешно!");
-                break;
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"Вошли в катч");
-                Console.WriteLine($"Ошибка реконнекта: {ex.Message}");
-                delay *= 2;
-                if (delay > 30000) delay = 30000;
+                OnUi(() =>
+                {
+                    IndicatorColor = Palette.Yellow;
+                    IndicatorText = "Соединение";
+                });
+                try
+                {
+                    var session = _sessionManager.LoadSession();
+                    if (session == null)
+                    {
+                        ReturnToLogin("Требуется вход");
+                        break;
+                    }
+                    await AutoLoginAsync(session);
+                    OnUi(() =>
+                    {
+                        IndicatorColor = Palette.Green;
+                        IndicatorText = "Подключено";
+                    });
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[NET] Ошибка переподключения: {ex.Message}");
+                    if (_sessionManager.LoadSession() == null)
+                    {
+                        ReturnToLogin("Сессия истекла, войдите снова");
+                        break;
+                    }
 
-                Dispatcher.UIThread.Post(() => IndicatorText = $"Повтор через {delay / 1000} сек...");
+                    delay = Math.Min(delay * 2, 30000);
+                    OnUi(() => IndicatorText = $"Повтор через {delay / 1000} сек...");
 
-                await Task.Delay(delay);
+                    var delayCts = new CancellationTokenSource();
+                    _reconnectDelayCts = delayCts;
+                    try
+                    {
+                        await Task.Delay(delay, delayCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        delay = 1000;
+                    }
+                    finally
+                    {
+                        if (ReferenceEquals(_reconnectDelayCts, delayCts))
+                        {
+                            _reconnectDelayCts = null;
+                        }
+                        delayCts.Dispose();
+                    }
+                }
             }
         }
+        finally
+        {
+            Interlocked.Exchange(ref _reconnectRunning, 0);
+        }
+    }
+
+    private void ReturnToLogin(string status)
+    {
+        OnUi(() =>
+        {
+            IndicatorColor = Palette.Gray;
+            IndicatorText = "Нет сети";
+            StatusMessage = status;
+            IsLoginVisible = true;
+            IsRegisterVisible = false;
+            IsMainVisible = false;
+        });
     }
 
     private void StatingConnection(ConnectionStates? states)
     {
         if (states == ConnectionStates.Connected)
         {
-            Dispatcher.UIThread.Post(() =>
+            OnUi(() =>
             {
                 IndicatorText = "Подключено";
                 IndicatorColor = Palette.Green;
@@ -916,7 +1274,7 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         if (states == ConnectionStates.Connecting)
         {
-            Dispatcher.UIThread.Post(() =>
+            OnUi(() =>
             {
                 IndicatorText = "Соединение";
                 IndicatorColor = Palette.Yellow;
@@ -924,25 +1282,23 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         if (states == ConnectionStates.Disconnected)
         {
-            Dispatcher.UIThread.Post(() =>
+            OnUi(() =>
             {
                 IndicatorText = "Нет сети";
                 IndicatorColor = Palette.Gray;
                 DetachCallService();
             });
-            if (!_isReconnecting)
-            {
-                _ = ReconnectLoopAsync();
-            }
+            _ = ReconnectLoopAsync();
         }
     }
 
     private void AttachCallService()
     {
-        Dispatcher.UIThread.Post(() =>
+        Guid myId = _myId;
+        OnUi(() =>
         {
             DetachCallService();
-            _callService = new CallService(_net, _myId, _config.ForceTurnRelay);
+            _callService = new CallService(_net, myId, _config.ForceTurnRelay);
             Call.Attach(_callService, ResolvePeerName);
         });
     }
@@ -969,10 +1325,17 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public void ReconnectNow()
     {
-        _isReconnecting = false;
-        IndicatorColor = Palette.Yellow;
-        IndicatorText = "Соединение";
-        _ = ReconnectLoopAsync();
+        if (Volatile.Read(ref _reconnectRunning) == 0)
+        {
+            _ = ReconnectLoopAsync();
+            return;
+        }
+        OnUi(() =>
+        {
+            IndicatorColor = Palette.Yellow;
+            IndicatorText = "Соединение";
+        });
+        _reconnectDelayCts?.Cancel();
     }
 
     public void SwitchToRegister()
@@ -989,17 +1352,11 @@ public partial class MainWindowViewModel : ViewModelBase
         IsRegisterVisible = false;
         IsMainVisible = false;
     }
-    public void ResetAfterRegisterOrLogin()
-    {
-        IsLoginVisible = false;
-        IsRegisterVisible = false;
-        IsMainVisible = true;
-    }
     private async Task ProcessIncomingMessageAsync(Message msg)
     {
-        var user = ActiveChats.FirstOrDefault(i => i.Id == msg.SenderID);
-        if (user == null)
+        try
         {
+<<<<<<< HEAD
             user = new User("Unknown", msg.SenderUsername) { Id = msg.SenderID };
             ActiveChats.Add(user);
         }
@@ -1026,12 +1383,67 @@ public partial class MainWindowViewModel : ViewModelBase
             _lastMessageInfo[msg.SenderID] = new LastMessageInfo { Time = DateTime.Now, Status = MessageStatus.Delivered, IsOwn = false };
             _lastOwnMsgIds.Remove(msg.SenderID);
             if (SelectedUser == null || SelectedUser.Id != msg.SenderID)
+=======
+            var senderName = string.IsNullOrWhiteSpace(msg.SenderUsername) ? "Unknown" : msg.SenderUsername;
+            User user = await Dispatcher.UIThread.InvokeAsync(() =>
+>>>>>>> frontendmaxxing
             {
-                user.UnreadCount++;
-                _ = _localMessages.SaveUserAsync(user);
+                var existing = ActiveChats.FirstOrDefault(i => i.Id == msg.SenderID);
+                if (existing == null)
+                {
+                    existing = new User(senderName, senderName) { Id = msg.SenderID };
+                    ActiveChats.Add(existing);
+                }
+                return existing;
+            });
+
+            if (string.IsNullOrEmpty(user.PublicKey))
+            {
+                await FetchPublicKeyAsync(user);
             }
-        });
+
+            var decryptedText = TryDecryptMessageText(msg, null, user.PublicKey);
+            if (decryptedText != null)
+            {
+                msg.Text = decryptedText;
+            }
+            else if (Deser.DeserJson<EncryptedPayload>(msg.Text ?? string.Empty) != null)
+            {
+                msg.Text = UndecryptableMessageText;
+            }
+
+            OnUi(() =>
+            {
+                if (SelectedUser != null && msg.SenderID == SelectedUser.Id)
+                {
+                    if (ChatMessages.All(m => m.Id != msg.Id))
+                    {
+                        ChatMessages.Add(msg);
+                    }
+                }
+                else
+                {
+                    StatusMessage = $"Новое сообщение от {msg.SenderUsername}";
+                }
+                user.LastMessageText = msg.Text;
+                lock (_stateLock)
+                {
+                    _lastMessageInfo[msg.SenderID] = new LastMessageInfo { Time = DateTime.Now, Status = MessageStatus.Delivered, IsOwn = false };
+                    _lastOwnMsgIds.Remove(msg.SenderID);
+                }
+                if (SelectedUser == null || SelectedUser.Id != msg.SenderID)
+                {
+                    user.UnreadCount++;
+                    _ = _localMessages.SaveUserAsync(user);
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Ошибка приёма сообщения: {ex.Message}");
+        }
     }
+
     private void HandleIncomingMessage(Message msg)
     {
         _ = ProcessIncomingMessageAsync(msg);
@@ -1040,115 +1452,214 @@ public partial class MainWindowViewModel : ViewModelBase
     public void FlaggingSearch()
     {
         SearchResult.Clear();
+        SearchResultMessage = "";
         IsSearchVisible = true;
     }
+
     public void CancelSearch()
     {
         SearchingText = "";
+        SearchResultMessage = "";
         IsSearchVisible = false;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!IsSearchVisible)
+            {
+                SearchResult.Clear();
+            }
+        });
     }
+
     public async Task LoadChatHistory(Guid targetId)
+    {
+        int token = Interlocked.Increment(ref _chatLoadToken);
+        await LoadChatHistoryCore(targetId, token);
+    }
+
+    private async Task LoadChatHistoryCore(Guid targetId, int token)
     {
         try
         {
-            string? peerPublicKey = SelectedUser?.PublicKey;
-            var localById = new Dictionary<Guid, Message>();
+            User? peer;
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                peer = SelectedUser?.Id == targetId ? SelectedUser : ActiveChats.FirstOrDefault(u => u.Id == targetId);
+            }
+            else
+            {
+                peer = await Dispatcher.UIThread.InvokeAsync(() =>
+                    SelectedUser?.Id == targetId ? SelectedUser : ActiveChats.FirstOrDefault(u => u.Id == targetId));
+            }
+            string? peerPublicKey = peer?.PublicKey;
+            string peerUsername = peer?.Username ?? "";
+            var localHistory = new List<Message>();
+
             if (_myId != Guid.Empty)
             {
-                StatusMessage = $"Загрузка чата с @{SelectedUser?.Username}...";
+                SetStatus($"Загрузка чата с @{peerUsername}...");
+                localHistory = await _localMessages.GetChatHistoryAsync(_myId, targetId);
+                if (IsStaleChatLoad(targetId, token)) return;
 
-                var resultFromLoading = await _localMessages.GetChatHistoryAsync(_myId, targetId);
-                localById = resultFromLoading.ToDictionary(m => m.Id);
                 if (_crypto == null || string.IsNullOrWhiteSpace(peerPublicKey))
                 {
-                    StatusMessage = "Публичный ключ собеседника не найден!";
+                    SetStatus("Публичный ключ собеседника не найден!");
                 }
 
-                Dispatcher.UIThread.Post(() =>
-                {
-                    ChatMessages.Clear();
-                    foreach (var c in resultFromLoading)
-                    {
-                        var decrypted = TryDecryptMessageText(c, null, peerPublicKey);
-                        if (decrypted != null)
-                        {
-                            c.Text = decrypted;
-                        }
-                        else if (Deser.DeserJson<EncryptedPayload>(c.Text ?? string.Empty) != null)
-                        {
-                            c.Text = UndecryptableMessageText;
-                        }
-                        ChatMessages.Add(c);
-                    }
-                });
+                var decodedLocal = await Task.Run(() => DecodeLocalChatHistory(localHistory, peerPublicKey));
+                ApplyChatMessages(targetId, token, decodedLocal);
             }
+
             var joinedStr = string.Join("|", _myId, targetId);
             var packet = new NetworkPacket(PacketType.GetChatsHistory, joinedStr);
-
             var result = await _net.SendAndWaitAsync(packet);
+            if (IsStaleChatLoad(targetId, token)) return;
+
             var history = Deser.DeserJson<List<Message>>(result);
-
-            if (history != null)
+            if (history == null)
             {
-                foreach (var msg in history)
-                {
-                    await _localMessages.SaveMessagesAsync(msg);
-                }
-                Dispatcher.UIThread.Post(() =>
-                {
-                    ChatMessages.Clear();
-                    foreach (var msg in history)
-                    {
-                        localById.TryGetValue(msg.Id, out var localCopy);
-                        var decrypted = TryDecryptMessageText(msg, localCopy, peerPublicKey);
-                        if (decrypted != null)
-                        {
-                            msg.Text = decrypted;
-                        }
-                        else if (Deser.DeserJson<EncryptedPayload>(msg.Text ?? string.Empty) != null)
-                        {
-                            msg.Text = UndecryptableMessageText;
-                        }
-                        ChatMessages.Add(msg);
-                    }
-                });
-
-                StatusMessage = $"Чат с @{SelectedUser?.Username}";
+                SetStatus($"Чат с @{peerUsername}");
+                return;
             }
+
+            foreach (var msg in history)
+            {
+                await _localMessages.SaveMessagesAsync(msg);
+            }
+            if (IsStaleChatLoad(targetId, token)) return;
+
+            if (SameMessageHistory(localHistory, history))
+            {
+                SetStatus($"Чат с @{peerUsername}");
+                return;
+            }
+
+            var localById = new Dictionary<Guid, Message>();
+            foreach (var m in localHistory)
+            {
+                localById[m.Id] = m;
+            }
+            var decodedServer = await Task.Run(() => DecodeServerChatHistory(history, localById, peerPublicKey));
+            ApplyChatMessages(targetId, token, decodedServer);
+            SetStatus($"Чат с @{peerUsername}");
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Ошибка загрузки истории: {ex.Message}";
+            SetStatus($"Ошибка загрузки истории: {ex.Message}");
         }
+    }
+
+    private bool IsStaleChatLoad(Guid targetId, int token)
+    {
+        return Volatile.Read(ref _chatLoadToken) != token || SelectedUser?.Id != targetId;
+    }
+
+    private void ApplyChatMessages(Guid targetId, int token, List<Message> messages)
+    {
+        void Apply()
+        {
+            if (Volatile.Read(ref _chatLoadToken) != token || SelectedUser?.Id != targetId) return;
+            ChatMessages.Clear();
+            foreach (var message in messages)
+            {
+                ChatMessages.Add(message);
+            }
+        }
+        OnUi(Apply);
+    }
+
+    private static bool SameMessageHistory(List<Message> local, List<Message> server)
+    {
+        if (local.Count != server.Count) return false;
+        for (int i = 0; i < local.Count; i++)
+        {
+            if (local[i].Id != server[i].Id) return false;
+        }
+        return true;
+    }
+
+    private static Message CloneMessage(Message source)
+    {
+        return new Message(source.Text ?? "", source.SenderID, source.ReceiverID, source.Type)
+        {
+            Id = source.Id,
+            SentAt = source.SentAt,
+            Status = source.Status,
+            SenderUsername = source.SenderUsername
+        };
+    }
+
+    private List<Message> DecodeLocalChatHistory(List<Message> history, string? peerPublicKey)
+    {
+        var result = new List<Message>(history.Count);
+        foreach (var original in history)
+        {
+            var display = CloneMessage(original);
+            var decrypted = TryDecryptMessageText(display, null, peerPublicKey);
+            if (decrypted != null)
+            {
+                display.Text = decrypted;
+            }
+            else if (Deser.DeserJson<EncryptedPayload>(display.Text ?? string.Empty) != null)
+            {
+                display.Text = UndecryptableMessageText;
+            }
+            result.Add(display);
+        }
+        return result;
+    }
+
+    private List<Message> DecodeServerChatHistory(List<Message> history, Dictionary<Guid, Message> localById, string? peerPublicKey)
+    {
+        var result = new List<Message>(history.Count);
+        foreach (var msg in history)
+        {
+            localById.TryGetValue(msg.Id, out var localCopy);
+            var decrypted = TryDecryptMessageText(msg, localCopy, peerPublicKey);
+            if (decrypted != null)
+            {
+                msg.Text = decrypted;
+            }
+            else if (Deser.DeserJson<EncryptedPayload>(msg.Text ?? string.Empty) != null)
+            {
+                msg.Text = UndecryptableMessageText;
+            }
+            result.Add(msg);
+        }
+        return result;
     }
 
 
     public async Task SearchingUserAsync()
     {
-        if (shTools.check(SearchingText))
+        if (!shTools.check(SearchingText))
         {
-            var packet = new NetworkPacket(PacketType.SearchUser, SearchingText);
-
+            SetStatus("Введите имя пользователя для поиска");
+            return;
+        }
+        try
+        {
+            var packet = new NetworkPacket(PacketType.SearchUser, SearchingText.Trim());
             FlaggingSearch();
             var result = await _net.SendAndWaitAsync(packet);
-
-            var desering = Deser.DeserJson<User>(result);
-
-            if (desering != null)
+            var user = Deser.DeserJson<User>(result);
+            if (user == null)
             {
-                SearchResult.Add(desering);
+                SearchResultMessage = "Пользователь не найден";
+                SetStatus("Пользователь не найден");
+                return;
             }
-            else if (desering == null)
-            {
-                var dummy = new User("Такого польователя не существует", "Никого нет");
-                SearchResult.Add(dummy);
-                StatusMessage = "Пользователь не найден";
-            }
-
+            SearchResult.Add(user);
+            SearchResultMessage = "";
+            SetStatus($"Найден пользователь @{user.Username}");
+        }
+        catch (Exception ex)
+        {
+            SearchResultMessage = "Ошибка поиска";
+            SetStatus($"Ошибка поиска: {ex.Message}");
         }
     }
 
-    public async Task CreateGroupReq(string GroupName, List<Guid> members)
+    public async Task<bool> CreateGroupReq(string GroupName, List<Guid> members)
     {
         var createReq = new CreateGroupPayload() { GroupName = GroupName, MemberIds = members, IsGroup = true };
         var seringReq = Deser.SerJson(createReq);
@@ -1157,11 +1668,16 @@ public partial class MainWindowViewModel : ViewModelBase
         var deseringAnswer = Deser.DeserJson<GroupChat>(answer);
         if (deseringAnswer == null)
         {
-            StatusMessage = "Сервер не смог создать группу";
-            return;
+            SetStatus("Сервер не смог создать группу");
+            return false;
         }
-        Dispatcher.UIThread.Post(() =>
+        OnUi(() =>
         {
+            var existing = Groups.FirstOrDefault(g => g.Id == deseringAnswer.Id);
+            if (existing != null)
+            {
+                Groups.Remove(existing);
+            }
             Groups.Add(deseringAnswer);
             SelectedGroup = deseringAnswer;
         });
@@ -1170,6 +1686,7 @@ public partial class MainWindowViewModel : ViewModelBase
             RememberGroupMember(deseringAnswer.Id, memberId);
         }
         await DistributeMyGroupKey(deseringAnswer.Id, deseringAnswer.Members);
+        return true;
     }
 
     private readonly Dictionary<Guid, byte[]> _myGroupKeys = new();
@@ -1180,29 +1697,39 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public LastMessageInfo? GetLastMessageInfo(Guid userId)
     {
-        return _lastMessageInfo.TryGetValue(userId, out var info) ? info : null;
+        lock (_stateLock)
+        {
+            return _lastMessageInfo.TryGetValue(userId, out var info) ? info : null;
+        }
     }
 
     private byte[] EnsureMyGroupKey(Guid groupId)
     {
-        if (!_myGroupKeys.TryGetValue(groupId, out var key))
+        lock (_stateLock)
         {
-            key = _crypto!.GenerateSenderKeys();
-            _myGroupKeys[groupId] = key;
-            _vault.KeyWrite(groupId, _myId, key);
+            if (!_myGroupKeys.TryGetValue(groupId, out var key))
+            {
+                key = _crypto!.GenerateSenderKeys();
+                _myGroupKeys[groupId] = key;
+                _vault.KeyWrite(groupId, _myId, key);
+            }
+            return key;
         }
-        return key;
     }
 
     private void RememberGroupMember(Guid groupId, Guid memberId)
     {
-        if (!_knownGroupMembers.TryGetValue(groupId, out var set))
+        lock (_stateLock)
         {
-            set = new HashSet<Guid>();
-            _knownGroupMembers[groupId] = set;
+            if (!_knownGroupMembers.TryGetValue(groupId, out var set))
+            {
+                set = new HashSet<Guid>();
+                _knownGroupMembers[groupId] = set;
+            }
+            set.Add(memberId);
         }
-        set.Add(memberId);
     }
+
     private async Task DistributeMyGroupKey(Guid groupId, List<Guid>? targets = null)
     {
         if (_crypto == null)
@@ -1210,39 +1737,68 @@ public partial class MainWindowViewModel : ViewModelBase
             return;
         }
         byte[] mySenderKey = EnsureMyGroupKey(groupId);
-        if (targets == null)
+        List<Guid> targetList;
+        lock (_stateLock)
         {
-            targets = _knownGroupMembers.TryGetValue(groupId, out var known) ? known.ToList() : new List<Guid>();
+            if (targets == null)
+            {
+                targetList = _knownGroupMembers.TryGetValue(groupId, out var known) ? known.ToList() : new List<Guid>();
+            }
+            else
+            {
+                targetList = targets.ToList();
+            }
         }
-        if (!_groupKeySentTo.TryGetValue(groupId, out var sent))
+        foreach (var targetId in targetList.Distinct())
         {
-            sent = new HashSet<Guid>();
-            _groupKeySentTo[groupId] = sent;
-        }
-        foreach (var targetId in targets.Distinct())
-        {
-            if (targetId == _myId || sent.Contains(targetId))
+            if (targetId == _myId)
             {
                 continue;
             }
-            var packet = new NetworkPacket(PacketType.GetPublicKey, targetId.ToString());
-            var answer = await _net.SendAndWaitAsync(packet);
-
-            var id = answer?.Split('|');
-            if (id == null || id.Length < 2 || !Guid.TryParse(id[0], out var userId))
+            lock (_stateLock)
             {
-                Console.WriteLine($"[GROUP] Не удалось получить ключ участника {targetId}");
-                continue;
+                if (_groupKeySentTo.TryGetValue(groupId, out var sent) && sent.Contains(targetId))
+                {
+                    continue;
+                }
             }
-            var sharedSecret = _crypto.GetSharedSecret(id[1]);
-            var encMyKey = _crypto.EncryptBytes(mySenderKey, sharedSecret);
-            var serEncKey = Deser.SerJson(encMyKey);
-
-            var groupPayload = new GroupKeyPayload() { SenderId = _myId, GroupId = groupId, TargetUserId = userId, EncryptedSenderKeyBase64 = serEncKey };
-            var seringPayload = Deser.SerJson(groupPayload);
-            var networkPacket = new NetworkPacket(PacketType.SendingGroupKey, seringPayload);
-            await _net.SendPacket(networkPacket);
-            sent.Add(targetId);
+            try
+            {
+                var packet = new NetworkPacket(PacketType.GetPublicKey, targetId.ToString());
+                var answer = await _net.SendAndWaitAsync(packet);
+                var id = answer?.Split('|');
+                if (id == null || id.Length < 2 || string.IsNullOrEmpty(id[1]) || !Guid.TryParse(id[0], out var userId))
+                {
+                    continue;
+                }
+                var sharedSecret = _crypto.GetSharedSecret(id[1]);
+                EncryptedPayload encMyKey;
+                try
+                {
+                    encMyKey = _crypto.EncryptBytes(mySenderKey, sharedSecret);
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(sharedSecret);
+                }
+                var serEncKey = Deser.SerJson(encMyKey);
+                var groupPayload = new GroupKeyPayload() { SenderId = _myId, GroupId = groupId, TargetUserId = userId, EncryptedSenderKeyBase64 = serEncKey };
+                var seringPayload = Deser.SerJson(groupPayload);
+                await _net.SendPacket(new NetworkPacket(PacketType.SendingGroupKey, seringPayload));
+                lock (_stateLock)
+                {
+                    if (!_groupKeySentTo.TryGetValue(groupId, out var sent))
+                    {
+                        sent = new HashSet<Guid>();
+                        _groupKeySentTo[groupId] = sent;
+                    }
+                    sent.Add(targetId);
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[GROUP] Не удалось отправить ключ участнику {targetId}: {ex.Message}");
+            }
         }
     }
 
@@ -1250,14 +1806,14 @@ public partial class MainWindowViewModel : ViewModelBase
     {
         if (_crypto == null)
         {
-            StatusMessage = "Крипто-движок не загружен!";
+            SetStatus("Крипто-движок не загружен!");
             return null;
         }
         await DistributeMyGroupKey(groupId);
         byte[]? myKey = _vault.KeyGet(groupId, _myId);
         if (myKey == null)
         {
-            StatusMessage = "Нет ключа этой группы!";
+            SetStatus("Нет ключа этой группы!");
             return null;
         }
         EncryptedPayload eP = _crypto.Encrypt(text, myKey);
@@ -1286,25 +1842,40 @@ public partial class MainWindowViewModel : ViewModelBase
 
     public void ApplyServerConfig()
     {
-        if (!shTools.check(ServerIp))
+        string ip = (ServerIp ?? "").Trim();
+        if (!shTools.check(ip))
         {
             StatusMessage = "Адрес сервера не может быть пустым";
             return;
         }
-        if (!int.TryParse(ServerPort, out var port))
+        if (!int.TryParse(ServerPort, out var port) || port < 1 || port > 65535)
         {
             StatusMessage = "Порт должен быть числом от 1 до 65535";
             return;
         }
 
-        _config.ServerIp = ServerIp.Trim();
+        _config.ServerIp = ip;
         _config.ServerPort = port;
-        ConfigLoader.Save(_config);
+        try
+        {
+            ConfigLoader.Save(_config);
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Не удалось сохранить настройки: {ex.Message}";
+            return;
+        }
         IsServerConfigMenuVisible = false;
         StatusMessage = $"Сервер: {_config.ServerIp}:{_config.ServerPort}. Вступит в силу при следующем подключении";
     }
 
     public async Task LoadGroupHistory(Guid groupId)
+    {
+        int token = Interlocked.Increment(ref _chatLoadToken);
+        await LoadGroupHistoryCore(groupId, token);
+    }
+
+    private async Task LoadGroupHistoryCore(Guid groupId, int token)
     {
         try
         {
@@ -1313,12 +1884,16 @@ public partial class MainWindowViewModel : ViewModelBase
                 return;
             }
             var localHistory = await _localMessages.GetLocalGroupHistoryAsync(groupId);
-            RenderGroupHistory(groupId, localHistory);
+            if (IsStaleGroupLoad(groupId, token)) return;
+            var names = await GetUsernameSnapshotAsync();
+            var decodedLocal = await Task.Run(() => DecodeGroupHistory(groupId, localHistory, names));
+            ApplyGroupMessages(groupId, token, decodedLocal);
 
             try
             {
                 var packet = new NetworkPacket(PacketType.GetGroupHistory, groupId.ToString());
                 var answer = await _net.SendAndWaitAsync(packet);
+                if (IsStaleGroupLoad(groupId, token)) return;
                 var serverHistory = Deser.DeserJson<List<GroupMessagePayload>>(answer);
                 if (serverHistory == null)
                 {
@@ -1328,8 +1903,15 @@ public partial class MainWindowViewModel : ViewModelBase
                 {
                     await _localMessages.SaveLocalGroupMessageAsync(payload);
                 }
+                if (IsStaleGroupLoad(groupId, token)) return;
+                if (SameGroupHistory(localHistory, serverHistory))
+                {
+                    return;
+                }
                 var fresh = await _localMessages.GetLocalGroupHistoryAsync(groupId);
-                RenderGroupHistory(groupId, fresh);
+                if (IsStaleGroupLoad(groupId, token)) return;
+                var decodedFresh = await Task.Run(() => DecodeGroupHistory(groupId, fresh, names));
+                ApplyGroupMessages(groupId, token, decodedFresh);
             }
             catch (Exception Ex)
             {
@@ -1338,76 +1920,126 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Ошибка загрузки истории группы: {ex.Message}";
+            SetStatus($"Ошибка загрузки истории группы: {ex.Message}");
         }
     }
 
-    private void RenderGroupHistory(Guid groupId, List<GroupMessagePayload> history)
+    private bool IsStaleGroupLoad(Guid groupId, int token)
     {
-        if (_crypto == null)
+        return Volatile.Read(ref _chatLoadToken) != token || SelectedGroup?.Id != groupId;
+    }
+
+    private async Task<Dictionary<Guid, string>> GetUsernameSnapshotAsync()
+    {
+        Dictionary<Guid, string> Build()
         {
-            return;
-        }
-        var crypto = _crypto;
-        Dispatcher.UIThread.Post(() =>
-        {
-            ChatMessages.Clear();
-            foreach (var payload in history)
+            var map = new Dictionary<Guid, string>();
+            foreach (var user in ActiveChats)
             {
-                byte[]? senderKey = _vault.KeyGet(groupId, payload.SenderId);
-                if (senderKey == null)
-                {
-                    Console.WriteLine($"[GROUP] Нет ключа отправителя {payload.SenderId}, сообщение пропущено");
-                    continue;
-                }
-                var encryptedPayload = Deser.DeserJson<EncryptedPayload>(payload.EncryptedText);
-                if (encryptedPayload == null)
-                {
-                    continue;
-                }
-                try
-                {
-                    string plainText = crypto.Decrypt(encryptedPayload, senderKey);
-                    var knownUser = ActiveChats.FirstOrDefault(u => u.Id == payload.SenderId);
-                    var msg = new Message(plainText, payload.SenderId, groupId, MessageType.Text)
-                    {
-                        Id = payload.MessageId,
-                        SentAt = payload.SentAt,
-                        SenderUsername = knownUser?.Username ?? payload.SenderId.ToString("N")[..8]
-                    };
-                    ChatMessages.Add(msg);
-                }
-                catch
-                {
-                    StatusMessage = "Не удалось расшифровать сообщение из истории группы";
-                }
+                map[user.Id] = user.Username;
             }
-        });
+            return map;
+        }
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            return Build();
+        }
+        return await Dispatcher.UIThread.InvokeAsync(Build);
+    }
+
+    private static bool SameGroupHistory(List<GroupMessagePayload> local, List<GroupMessagePayload> server)
+    {
+        if (local.Count != server.Count) return false;
+        for (int i = 0; i < local.Count; i++)
+        {
+            if (local[i].MessageId != server[i].MessageId) return false;
+        }
+        return true;
+    }
+
+    private (List<Message> Messages, int Failed) DecodeGroupHistory(
+        Guid groupId, List<GroupMessagePayload> history, Dictionary<Guid, string> names)
+    {
+        var messages = new List<Message>(history.Count);
+        int failed = 0;
+        var crypto = _crypto;
+        if (crypto == null)
+        {
+            return (messages, 0);
+        }
+        foreach (var payload in history)
+        {
+            byte[]? senderKey = _vault.KeyGet(groupId, payload.SenderId);
+            if (senderKey == null)
+            {
+                failed++;
+                continue;
+            }
+            var encryptedPayload = Deser.DeserJson<EncryptedPayload>(payload.EncryptedText);
+            if (encryptedPayload == null)
+            {
+                failed++;
+                continue;
+            }
+            try
+            {
+                string plainText = crypto.Decrypt(encryptedPayload, senderKey);
+                string senderName = names.TryGetValue(payload.SenderId, out var username)
+                    ? username
+                    : payload.SenderId.ToString("N")[..8];
+                var msg = new Message(plainText, payload.SenderId, groupId, MessageType.Text)
+                {
+                    Id = payload.MessageId,
+                    SentAt = payload.SentAt,
+                    SenderUsername = senderName
+                };
+                messages.Add(msg);
+            }
+            catch
+            {
+                failed++;
+            }
+        }
+        return (messages, failed);
+    }
+
+    private void ApplyGroupMessages(Guid groupId, int token, (List<Message> Messages, int Failed) decoded)
+    {
+        void Apply()
+        {
+            if (Volatile.Read(ref _chatLoadToken) != token || SelectedGroup?.Id != groupId) return;
+            ChatMessages.Clear();
+            foreach (var message in decoded.Messages)
+            {
+                ChatMessages.Add(message);
+            }
+            if (decoded.Failed > 0)
+            {
+                StatusMessage = "Не удалось расшифровать часть сообщений группы";
+            }
+        }
+        OnUi(Apply);
     }
 
     private void EnsureGroupPlaceholder(Guid groupId)
     {
-        if (Groups.Any(g => g.Id == groupId))
+        OnUi(() =>
         {
-            return;
-        }
-        var placeholder = new GroupChat()
-        {
-            Id = groupId,
-            Name = $"Группа {groupId.ToString("N")[..6]}",
-            OwnerId = Guid.Empty,
-            Members = new List<Guid>()
-        };
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (!Groups.Any(g => g.Id == groupId))
+            if (Groups.Any(g => g.Id == groupId))
             {
-                Groups.Add(placeholder);
+                return;
             }
+            Groups.Add(new GroupChat()
+            {
+                Id = groupId,
+                Name = $"Группа {groupId.ToString("N")[..6]}",
+                OwnerId = Guid.Empty,
+                Members = new List<Guid>()
+            });
         });
     }
 
-    private async void HandleGroupMessage(GroupMessagePayload msg)
+    private void HandleGroupMessage(GroupMessagePayload msg)
     {
         _ = ProcessGroupMessageAsync(msg);
     }
@@ -1436,19 +2068,27 @@ public partial class MainWindowViewModel : ViewModelBase
 
             RememberGroupMember(payload.GroupId, payload.SenderId);
 
-            var knownUser = ActiveChats.FirstOrDefault(u => u.Id == payload.SenderId);
-            string senderName = knownUser?.Username ?? payload.SenderId.ToString("N")[..8];
+            string fallbackName = payload.SenderId.ToString("N")[..8];
+            string senderName = await Dispatcher.UIThread.InvokeAsync(() =>
+                ActiveChats.FirstOrDefault(u => u.Id == payload.SenderId)?.Username ?? fallbackName);
 
             EnsureGroupPlaceholder(payload.GroupId);
 
-            var displayMsg = new Message(plainText, payload.SenderId, payload.GroupId, MessageType.Text);
-            displayMsg.SenderUsername = senderName;
+            var displayMsg = new Message(plainText, payload.SenderId, payload.GroupId, MessageType.Text)
+            {
+                Id = payload.MessageId,
+                SentAt = payload.SentAt,
+                SenderUsername = senderName
+            };
 
-            Dispatcher.UIThread.Post(() =>
+            OnUi(() =>
             {
                 if (SelectedGroup != null && SelectedGroup.Id == payload.GroupId)
                 {
-                    ChatMessages.Add(displayMsg);
+                    if (ChatMessages.All(m => m.Id != displayMsg.Id))
+                    {
+                        ChatMessages.Add(displayMsg);
+                    }
                 }
                 else
                 {
@@ -1458,9 +2098,10 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Ошибка группового сообщения: {ex.Message}";
+            SetStatus($"Ошибка группового сообщения: {ex.Message}");
         }
     }
+
     private async void HandleIncomingGroupKey(GroupKeyPayload payload)
     {
         try
@@ -1478,99 +2119,140 @@ public partial class MainWindowViewModel : ViewModelBase
             var answer = await _net.SendAndWaitAsync(packet);
 
             var parts = answer?.Split('|');
-            if (parts == null || parts.Length < 2)
+            if (parts == null || parts.Length < 2 || string.IsNullOrEmpty(parts[1]))
             {
                 return;
             }
             byte[] sharedSecret = _crypto.GetSharedSecret(parts[1]);
-            byte[] cleanKey = _crypto.DecryptBytesToBytes(encryptedKey, sharedSecret);
+            byte[] cleanKey;
+            try
+            {
+                cleanKey = _crypto.DecryptBytesToBytes(encryptedKey, sharedSecret);
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(sharedSecret);
+            }
             _vault.KeyWrite(payload.GroupId, payload.SenderId, cleanKey);
 
             var ser = Deser.SerJson(payload);
-            var packetToServer = new NetworkPacket(PacketType.AckGroupKey, ser);
-            await _net.SendPacket(packetToServer);
-
-            if (SelectedGroup?.Id == payload.GroupId)
-            {
-                _ = LoadGroupHistory(payload.GroupId);
-            }
+            await _net.SendPacket(new NetworkPacket(PacketType.AckGroupKey, ser));
 
             RememberGroupMember(payload.GroupId, payload.SenderId);
             await DistributeMyGroupKey(payload.GroupId, new List<Guid> { payload.SenderId });
 
-            var known = Groups.Any(g => g.Id == payload.GroupId);
+            bool known = await Dispatcher.UIThread.InvokeAsync(() => Groups.Any(g => g.Id == payload.GroupId));
+            bool selected = await Dispatcher.UIThread.InvokeAsync(() => SelectedGroup?.Id == payload.GroupId);
             EnsureGroupPlaceholder(payload.GroupId);
-            Dispatcher.UIThread.Post(() => StatusMessage = known ? "Ключ группы получен" : "Тебя добавили в группу");
+            if (selected)
+            {
+                _ = LoadGroupHistory(payload.GroupId);
+            }
+            if (!known)
+            {
+                _ = LoadMyGroups();
+            }
+            SetStatus(known ? "Ключ группы получен" : "Тебя добавили в группу");
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Ошибка ключа группы: {ex.Message}";
+            SetStatus($"Ошибка ключа группы: {ex.Message}");
         }
     }
 
-    public async void OnLogClicked()
+    public async Task OnLogClicked()
     {
-        if (shTools.check(Username) && shTools.check(Password))
+        if (IsAuthBusy)
         {
+            return;
+        }
+        if (!shTools.check(Username) || !shTools.check(Password))
+        {
+            SetStatus("Заполните все поля!");
+            return;
+        }
+
+        IsAuthBusy = true;
+        try
+        {
+            string username = Username.Trim();
+            string password = Password;
+            SetStatus("Подключение к серверу...");
             await _net.ConnectAsync(_config.ServerIp, _config.ServerPort);
-            StatusMessage = "Вход..";
-            var loginPayload = new LoginPayload(Username, Password);
-            var user = await _net.AuthenticateAsync(loginPayload);
 
-            if (user != null)
-            {
-                _myId = user.Id;
-                MyUsername = user.Username;
-                var privateKey = _sessionManager.LoadPrivateKey();
-                if (privateKey != null)
-                {
-                    _crypto = new CryptoEngine();
-                    try
-                    {
-                        _crypto.LoadMyPrivateKey(privateKey);
-                    }
-                    finally
-                    {
-                        CryptographicOperations.ZeroMemory(privateKey);
-                    }
-                }
-                else
-                {
-                    StatusMessage = $"Критическая ошибка! Приватный ключ не найден. Чат невозможен";
-                }
-                await EnsurePublicKeyUploadedAsync();
-                _sessionManager.SaveSession(user.Username, Password, user.Id, _config.ServerIp);
-                StatusMessage = $"Добро пожаловать, {user.Username}";
-                _net.StartListening();
-                AttachCallService();
-                IsLoginVisible = false;
-                IsRegisterVisible = false;
-                IsMainVisible = true;
-
-                var result = await _net.SendAndWaitAsync(new NetworkPacket(PacketType.GetChats, _myId.ToString()));
-                var chats = Deser.DeserJson<List<User>>(result);
-                if (chats != null)
-                {
-                    ActiveChats.Clear();
-                    foreach (var c in chats)
-                    {
-                        ActiveChats.Add(c);
-                        await _localMessages.SaveUserAsync(c);
-                    }
-                }
-
-                await LoadMyGroups();
-            }
+            SetStatus("Вход...");
+            var user = await _net.AuthenticateAsync(new LoginPayload(username, password));
             if (user == null)
             {
-                StatusMessage = "Неверный логин или пароль";
+                SetStatus("Неверный логин или пароль");
+                return;
             }
+
+            var privateKey = _sessionManager.LoadPrivateKey();
+            if (privateKey == null)
+            {
+                SetStatus("Критическая ошибка! Приватный ключ не найден.");
+                return;
+            }
+            var crypto = new CryptoEngine();
+            try
+            {
+                crypto.LoadMyPrivateKey(privateKey);
+            }
+            catch (Exception ex)
+            {
+                crypto.Dispose();
+                SetStatus($"Ошибка приватного ключа: {ex.Message}");
+                return;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(privateKey);
+            }
+
+            _myId = user.Id;
+            MyUsername = user.Username;
+            _crypto?.Dispose();
+            _crypto = crypto;
+            _net.StartListening();
+            AttachCallService();
+
+            await EnsurePublicKeyUploadedAsync();
+
+            SetStatus("Загрузка чатов...");
+            var result = await _net.SendAndWaitAsync(new NetworkPacket(PacketType.GetChats, _myId.ToString()));
+            var chats = Deser.DeserJson<List<User>>(result);
+
+            CloseChat();
+            Groups.Clear();
+            ActiveChats.Clear();
+            if (chats != null)
+            {
+                foreach (var c in chats)
+                {
+                    ActiveChats.Add(c);
+                    await _localMessages.SaveUserAsync(c);
+                }
+            }
+
+            await LoadMyGroups();
+
+            _sessionManager.SaveSession(user.Username, password, user.Id, _config.ServerIp);
+            StatusMessage = $"Добро пожаловать, {user.Username}";
+            IsLoginVisible = false;
+            IsRegisterVisible = false;
+            IsMainVisible = true;
         }
-        else if (!shTools.check(Username) || !shTools.check(Password) || !shTools.check(Password) && !shTools.check(Password))
+        catch (Exception ex)
         {
-            StatusMessage = "Заполните все поля!";
+            SetStatus($"Ошибка входа: {ex.Message}");
+        }
+        finally
+        {
+            IsAuthBusy = false;
         }
     }
+
     public async Task OnSendClicked()
     {
         try
@@ -1579,85 +2261,109 @@ public partial class MainWindowViewModel : ViewModelBase
             {
                 return;
             }
+            string text = NewMessageText;
 
             if (SelectedGroup != null)
             {
                 var groupId = SelectedGroup.Id;
-                var groupText = NewMessageText;
-                var sentGroupMsg = await SendGroupMessage(groupText, groupId);
+                var sentGroupMsg = await SendGroupMessage(text, groupId);
                 if (sentGroupMsg == null)
                 {
                     return;
                 }
                 await _localMessages.SaveLocalGroupMessageAsync(sentGroupMsg);
-                var groupDisplayMsg = new Message(groupText, _myId, groupId, MessageType.Text)
+                var groupDisplayMsg = new Message(text, _myId, groupId, MessageType.Text)
                 {
                     Id = sentGroupMsg.MessageId,
                     SentAt = sentGroupMsg.SentAt
                 };
-                Dispatcher.UIThread.Post(() =>
+                OnUi(() =>
                 {
-                    ChatMessages.Add(groupDisplayMsg);
-                    NewMessageText = "";
+                    if (SelectedGroup?.Id == groupId)
+                    {
+                        ChatMessages.Add(groupDisplayMsg);
+                    }
+                    if (NewMessageText == text)
+                    {
+                        NewMessageText = "";
+                    }
                 });
                 return;
             }
 
-            if (SelectedUser == null)
+            var peer = SelectedUser;
+            if (peer == null)
             {
                 return;
             }
-            var checking = ActiveChats.FirstOrDefault(i => i.Id == SelectedUser.Id);
-            if (checking == null)
+            if (string.IsNullOrEmpty(peer.PublicKey))
             {
-                ActiveChats.Add(SelectedUser);
+                await FetchPublicKeyAsync(peer);
             }
-            await FetchPublicKeyAsync(SelectedUser);
-            var msg = new Message(NewMessageText, _myId, SelectedUser.Id, MessageType.Text);
-            var originalText = NewMessageText;
-            if (_crypto != null && !string.IsNullOrEmpty(SelectedUser.PublicKey))
+
+            var crypto = _crypto;
+            if (crypto == null)
             {
-                msg.Text = Deser.SerJson(EncryptForPeer(originalText, SelectedUser.PublicKey));
+                SetStatus("Твой приватный ключ не загружен!");
+                return;
             }
-            else
+            if (string.IsNullOrEmpty(peer.PublicKey))
             {
-                if (_crypto == null) StatusMessage = "Твой приватный ключ не загружен!";
-                else
+                SetStatus("У собеседника нет публичного ключа!");
+                return;
+            }
+
+            var msg = new Message(Deser.SerJson(EncryptForPeer(text, peer.PublicKey)), _myId, peer.Id, MessageType.Text)
+            {
+                Status = MessageStatus.Pending
+            };
+            await _localMessages.SaveMessagesAsync(CreateLocalMessageCopy(msg, text));
+            await _net.SendPacket(new NetworkPacket(PacketType.ChatMessage, Deser.SerJson(msg)));
+
+            var displayMsg = new Message(text, _myId, peer.Id, MessageType.Text)
+            {
+                Id = msg.Id,
+                SentAt = msg.SentAt,
+                Status = MessageStatus.Sent
+            };
+
+            OnUi(() =>
+            {
+                var chatUser = ActiveChats.FirstOrDefault(u => u.Id == peer.Id) ?? peer;
+                lock (_stateLock)
                 {
-                    StatusMessage = "У собеседника нет публичного ключа!";
+                    _lastMessageInfo[chatUser.Id] = new LastMessageInfo { Time = msg.SentAt, Status = MessageStatus.Sent, IsOwn = true };
+                    _lastOwnMsgIds[chatUser.Id] = msg.Id;
                 }
-                return;
-            }
-            msg.Status = MessageStatus.Pending;
-            await _localMessages.SaveMessagesAsync(CreateLocalMessageCopy(msg, originalText));
-            var sering = Deser.SerJson(msg);
-            var newPacket = new NetworkPacket(PacketType.ChatMessage, sering);
-            await _net.SendPacket(newPacket);
-            var chatUser = SelectedUser;
-            _lastMessageInfo[chatUser.Id] = new LastMessageInfo { Time = DateTime.Now, Status = MessageStatus.Sent, IsOwn = true };
-            _lastOwnMsgIds[chatUser.Id] = msg.Id;
-            chatUser.LastMessageText = $"Вы: {originalText}";
-            _ = _localMessages.SaveUserAsync(chatUser);
-            var displayMsg = new Message(originalText, _myId, SelectedUser.Id, MessageType.Text);
-            Dispatcher.UIThread.Post(() =>
-            {
-                ChatMessages.Add(displayMsg);
-                NewMessageText = "";
+                chatUser.LastMessageText = $"Вы: {text}";
+                _ = _localMessages.SaveUserAsync(chatUser);
+                if (SelectedUser?.Id == peer.Id)
+                {
+                    ChatMessages.Add(displayMsg);
+                }
+                if (NewMessageText == text)
+                {
+                    NewMessageText = "";
+                }
             });
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Ошибка отправки: {ex.Message}";
+            SetStatus($"Ошибка отправки: {ex.Message}");
         }
     }
-    private async Task PrepareChatAsync(User user)
+
+    private async Task PrepareChatAsync(User user, int token)
     {
         if (string.IsNullOrEmpty(user.PublicKey))
         {
             await FetchPublicKeyAsync(user);
         }
-
-        await LoadChatHistory(user.Id);
+        if (Volatile.Read(ref _chatLoadToken) != token || SelectedUser?.Id != user.Id)
+        {
+            return;
+        }
+        await LoadChatHistoryCore(user.Id, token);
     }
     private async Task EnsurePublicKeyUploadedAsync()
     {
@@ -1693,7 +2399,7 @@ public partial class MainWindowViewModel : ViewModelBase
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Не удалось обновить публичный ключ: {ex.Message}";
+            SetStatus($"Не удалось обновить публичный ключ: {ex.Message}");
         }
     }
 
@@ -1800,49 +2506,74 @@ public partial class MainWindowViewModel : ViewModelBase
             var result = await _net.SendAndWaitAsync(packet);
             var parts = result?.Split('|');
 
-            if (parts != null && parts.Length == 2)
+            if (parts != null && parts.Length == 2 && !string.IsNullOrWhiteSpace(parts[1]))
             {
                 user.PublicKey = parts[1];
                 await _localMessages.SaveUserAsync(user);
-
-                StatusMessage = "Ключ собеседника получен.";
             }
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Ошибка загрузки ключа: {ex.Message}";
+            SetStatus($"Ошибка загрузки ключа: {ex.Message}");
         }
     }
+
     public async Task OnRegisterClick()
     {
-        if (shTools.check(RegName) && shTools.check(RegUsername) && shTools.check(RegPassword))
+        if (IsAuthBusy)
         {
-            using var crypto = new CryptoEngine();
-            var publicKey = crypto.GetMyPublicKeyBase64();
-            var privateKey = crypto.ExportMyPrivateKey();
-            _sessionManager.SavePrivateKey(privateKey);
-            var payload = new RegisterPayload(RegName, RegUsername, RegPassword, publicKey);
-            try
+            return;
+        }
+        if (!shTools.check(RegName) || !shTools.check(RegUsername) || !shTools.check(RegPassword))
+        {
+            SetStatus("Заполните все поля!");
+            return;
+        }
+
+        IsAuthBusy = true;
+        try
+        {
+            string publicKey;
+            using (var crypto = new CryptoEngine())
             {
-                var success = await _net.RegisterAsync(payload);
-                if (success)
+                publicKey = crypto.GetMyPublicKeyBase64();
+                var privateKey = crypto.ExportMyPrivateKey();
+                try
                 {
-                    StatusMessage = "Успешная регистрация, теперь войдите";
-                    SwitchToLogin();
-                    Username = RegUsername;
+                    _sessionManager.SavePrivateKey(privateKey);
                 }
-                else
+                finally
                 {
-                    _sessionManager.DeletePrivateKey();
-                    StatusMessage = "Ошибка регистрации. Возможно, username занят.";
+                    CryptographicOperations.ZeroMemory(privateKey);
                 }
             }
-            catch (Exception ex)
+
+            string name = RegName.Trim();
+            string username = RegUsername.Trim();
+            var payload = new RegisterPayload(name, username, RegPassword, publicKey);
+            var success = await _net.RegisterAsync(payload);
+            if (success)
             {
-                StatusMessage = $"Ошибка регистрации: {ex.Message}";
+                Username = username;
+                SwitchToLogin();
+                StatusMessage = "Успешная регистрация, теперь войдите";
+                RegName = "";
+                RegUsername = "";
+                RegPassword = "";
             }
-
-
+            else
+            {
+                _sessionManager.DeletePrivateKey();
+                StatusMessage = "Ошибка регистрации. Возможно, username занят.";
+            }
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"Ошибка регистрации: {ex.Message}";
+        }
+        finally
+        {
+            IsAuthBusy = false;
         }
     }
 
